@@ -1,0 +1,1088 @@
+---
+title: "Accident Vasculaire Cérébral"
+author: "Iruomachi IRUOMAH et Yann BROCHET"
+format: 
+  revealjs:
+    highlight-style: tango
+    theme: beige
+    footer: Classification
+    transition: slide
+    embed: true
+
+---
+
+```{r}
+#| message: false
+library(knitr)
+library(kableExtra)
+library(naniar)
+library(dbplyr)
+library(ggplot2)
+library(tidyverse)
+library(tidymodels)
+library(smotefamily)
+library(patchwork) 
+library(themis)
+library(discrim)
+library(doParallel)
+library(patchwork)
+library(naivebayes)
+```
+
+```{r, fonction}
+pourcent <- function(x){
+  x*100
+}
+
+tab_res <- function(x, estim) {
+  
+  metrics <- metric_set(accuracy, f_meas, recall, precision, specificity)
+  
+  auc <- metric_set(roc_auc)
+  
+  rocauc <- x  |> 
+    roc_auc(truth = stroke, 
+            .pred_1, .pred_0,
+            estimator = "macro_weighted")
+  
+  
+  tab <- x |> 
+    metrics(truth = stroke, 
+            estimate = c(.pred_class), 
+            estimator = estim) |> 
+    add_row(rocauc)
+  
+  accuracy_value <- tab |> 
+    filter(.metric == "accuracy") |> 
+    pull(.estimate)
+  
+  error <- tibble(
+    .metric = "error",
+    .estimator = estim,
+    .estimate = 1 - accuracy_value
+  )
+  
+  
+  tab <- bind_rows(tab, error)
+  
+  tab$.estimate <- tab$.estimate |> round(3) |> pourcent()
+  
+  tab
+}
+```
+
+
+
+```{r}
+df <- read.table("data/healthcare-dataset-stroke-data.csv",
+                 sep = ",",
+                 header = TRUE,
+                 stringsAsFactors = TRUE)[-1]
+
+df$bmi <- ifelse(df$bmi == "N/A", NA, df$bmi)
+
+df <- df |> na.omit()
+
+df <- df[df$gender != "Other", ]
+
+df$gender <- df$gender |> as.character() |> as.factor()
+
+df$stroke <- df$stroke |> as.factor()
+
+df$bmi  <- df$bmi |> as.numeric()
+```
+
+## Accident Vasculaire Cérébral
+
+- 15 millions de personnes touchées par un AVC chaque année dans le monde.
+- 1ère cause de handicap acquis chez l’adulte.
+- 2e cause de mortalité mondiale après les maladies cardiaques.
+- En France, 1 AVC toutes les 4 minutes.
+- **<span style="color:red; text-decoration:underline;">Facteur :</span>** **Hypertension artérielle**, **Tabagisme et alcool**, **Diabète et obésité**, **Manque d’activité physique**
+
+---
+
+## Sommaire
+
+- Présentation de nos données
+- Analyse descriptive
+- Préparation de nos données
+- Présentation des différents modèles construits
+- Choix du meilleur modèle
+- Conclusion
+
+---
+
+## Présentation de nos données 
+
+- Données sur les caractéristiques des individus victimes d'un AVC ou non
+- 5 110 observations et 11 variables <- 4908 observations après transformation
+- 3 variables quantitatives et 8 variables qualitatives
+
+**<span style="color:red; text-decoration:underline;">L'objectif :</span>** Prédire si un individu, via ses caractéristiques, est victime d'un AVC ou non. 
+
+
+# Analyse descriptive
+
+---
+
+## Nos variables
+
+stroke <- l'individu a fait un AVC ou non (factor)
+
+::: panel-tabset
+
+### Variable à prédire
+
+```{r, fig.height=4, fig.width=5}
+ggplot(df, aes(x=stroke)) +
+  geom_bar(fill = "steelblue", color = "black") +
+  labs(title = "Fréquence d'apparition", x = "stroke", y = "Effectif") +
+  theme_minimal()
+```
+
+### Variable explicatives
+
+```{r}
+variable_info <- data.frame(
+  Variable = c("gender", "age", "hypertension", "heart_disease", "ever_married",
+               "work_type", "Residence_type", "avg_glucose_level", "bmi", "smoking_status"),
+  Type = c("factor", "numeric", "integer", "integer", "factor",
+           "factor", "factor", "numeric", "integer", "factor"),
+  Description = c("Sexe de l'individu", 
+                  "Âge de l'individu",
+                  "Hypertension (0 = non, 1 = oui)",
+                  "Maladie cardiaque (0 = non, 1 = oui)",
+                  "Marié(e) ou non",
+                  "Type de travail",
+                  "Zone rural ou urbain",
+                  "Niveau moyen de glucose",
+                  "Indice de masse corporelle (BMI)",
+                  "Statut de fumeur"))
+  
+kable(variable_info) |> 
+  kable_styling(font_size = 18)
+
+```
+
+:::
+
+---
+
+## Variables quantitatives
+
+- On effectue un test de student pour tester la significativité de nos données
+
+```{r}
+test_age <- t.test(age ~ stroke, data = df)
+test_glucose <- t.test(avg_glucose_level ~ stroke, data = df)
+test_bmi <- t.test(bmi ~ stroke, data = df)
+
+results <- data.frame(
+  Variable = c("Age", "Avg Glucose Level", "BMI"),
+  p_value = c(format(test_age$p.value, scientific = TRUE),
+              format(test_glucose$p.value, scientific = TRUE),
+              format(test_bmi$p.value, scientific = TRUE)))
+
+results |> 
+  kbl() |> 
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover", "condensed"))
+```
+
+---
+
+## Variables qualitatives 
+
+- Regardons les proportions que prennent les modalités dans nos variables afin d'analyser les liaisons qu'elles auraient avec la variable à prédire
+
+```{r}
+p1 <- ggplot(df, aes(x=gender, fill = stroke)) + geom_bar(color = "black") + labs(title = "Gender") + theme_minimal() 
+p2 <- ggplot(df, aes(x=ever_married, fill = stroke)) + geom_bar(color = "black") + labs(title = "Ever Married") + theme_minimal()
+p3 <- ggplot(df, aes(x=work_type, fill = stroke)) + geom_bar(color = "black") + labs(title = "Work Type") + theme_minimal()
+p4 <- ggplot(df, aes(x=Residence_type, fill = stroke)) + geom_bar(color = "black") + labs(title = "Residence Type") + theme_minimal()
+p5 <- ggplot(df, aes(x=smoking_status, fill = stroke)) + geom_bar(color = "black") + labs(title = "Smoking Status") + theme_minimal()
+p6 <- ggplot(df, aes(x=hypertension), fill = stroke) + geom_bar(color = "black") + labs(title = "hypertension") + theme_minimal()
+p7 <- ggplot(df, aes(x=heart_disease), fill = stroke) + geom_bar(color = "black") + labs(title = "heart_disease") + theme_minimal()
+
+
+(p1 | p2 ) / (p3 | p4) / (p5 | p6) / p7
+```
+
+---
+
+## Test du Chi^2
+
+- On effectue un test du Chi^2 pour tester la significativité de nos données
+
+```{r}
+test_gender <- chisq.test(table(df$gender, df$stroke))
+test_ever_married <- chisq.test(table(df$ever_married, df$stroke))
+test_work_type <- chisq.test(table(df$work_type, df$stroke))
+test_residence_type <- chisq.test(table(df$Residence_type, df$stroke))
+test_smoking_status <- chisq.test(table(df$smoking_status, df$stroke))
+test_hypertension <- chisq.test(table(df$hypertension, df$stroke))
+test_heart_disease <- chisq.test(table(df$heart_disease, df$stroke))
+
+
+results <- data.frame(
+  Variable = c("Gender", "Ever Married", "Work Type", "Residence Type", "Smoking Status", 
+               "Hypertension", "Heart Disease"),
+  p_value = c(test_gender$p.value, test_ever_married$p.value, test_work_type$p.value, 
+              test_residence_type$p.value, test_smoking_status$p.value,
+              test_hypertension$p.value, test_heart_disease$p.value)
+)
+
+kable(results) |> kable_styling(font_size = 28)
+```
+
+# Préparation des données 
+
+## Colinéarité 
+
+```{r}
+corrplot::corrplot(cor(df[,-c(1,3,4,5,6,7,10,11)]), 
+                   method = "color",
+                   col = colorRampPalette(c("blue", "white", "red"))(200),
+                   type = "upper",
+                   diag = FALSE,
+                   tl.col = "black",
+                   addCoef.col = "black")
+```
+
+## Échantillonage
+
+- Gros désiquilibre sur la variable à prédire 
+- Utilisation de l'algorithme SMOTE pour équilibrer les données
+- Utilisation donc de step_smote (librairie themis) 
+- Pour optimiser les hyperparamètres : validation croisée à 10 plis
+
+## Découpage des données 
+
+- 3/4 des données seront utilisées pour l'entraînement
+- 1/4 pour les données test
+- Pour que les classes soit équitablement réparties dans ce découpage, on utilisera l'argument : strata
+- Pour nos variables qualitatives, on fera un encodage One-Hot
+- la fonction step_dummy (librairie recipes) le fera automatiquement
+
+```{r}
+split_data <- initial_split(df, prop = 3/4, strata = stroke)
+
+data_train <- split_data |> training()
+```
+
+## Métrics
+
+- On privilégiera la métric recall à accuracy
+- Dans le milieu médical, les cas positifs sont plus rare que les cas négatifs
+- L'accuracy sera élevé car la majorité des patients n'ont pas eu d'AVC
+- Recall : mesure la capacité du modèle à identifier correctement les cas positifs
+- Un faible recall signifie que des AVC sont manqués...
+- Mieux vaut un faux positif qu'un faux négatif
+
+# Linear Discriminant Analysis
+
+## Spécification et recette du modèle 
+
+
+```{r, echo = TRUE}
+lda_mod <- discrim_linear() |>
+  set_engine("MASS") |> 
+  set_mode("classification")
+
+rec_lda <- recipe(stroke ~ ., data = data_train) |> 
+  step_center(all_numeric_predictors()) |>  
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |> 
+  step_smote(stroke, over_ratio = tune(), neighbors = tune()) 
+```
+
+## Optimisation des hyperparamètres
+
+::: {.layout-nrow}
+
+<div style="text-align:center;">
+
+```{r, fig.height=4, fig.width=6}
+load("mod/tune/lda_tune.RData")
+load("mod/fit/lda_fit.RData")
+
+autoplot(tune_res_lda)
+```
+
+</div>
+
+```{r}
+lda_para <- tune_res_lda |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(over_ratio, neighbors) |> 
+  kable() |> 
+  kable_styling(font_size = 26)
+
+lda_para
+```
+
+:::
+
+## Matrice de confusion
+
+```{r}
+tab_lda <- lda_fit |> collect_predictions()
+
+lda_conf_mat <- tab_lda |> 
+  conf_mat(stroke, .pred_class) 
+
+lda_conf_matrix <- as.matrix(lda_conf_mat$table) 
+
+colnames(lda_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(lda_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(lda_conf_matrix, align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+## Courbe ROC
+
+```{r}
+lda_fit |> collect_predictions() |> roc_curve(stroke, .pred_1) |> autoplot()
+```
+
+## Performance globale
+
+```{r}
+tab_res(tab_lda, "binary") |> kable()
+```
+
+# Quadratic Discriminant Analysis
+
+## Pas adapté à nos données
+
+- Matrices de covariance mal conditionnées
+- QDA trop sensible à la colinéarité 
+- Réduction des corrélations (step_corr) insuffisante pour stabiliser le modèle
+- Rééquilibrage par downsampling inefficace (erreurs persistantes)
+- forte sensibilité à la colinéarité et au faible nombre d'observations dans la classe minoritaire
+- Classe AVC trop petite pour une estimation stable
+
+# K plus proches voisins
+
+## Spécification et recette du modèle
+
+```{r, echo=TRUE}
+knn_mod <- nearest_neighbor() |>
+  set_mode("classification") |>
+  set_engine("kknn") |>
+  set_args(neighbors = tune())
+
+rec_knn <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |> 
+  step_smote(stroke, over_ratio = tune())
+```
+
+## Optimisation des hyperparamètres
+
+::: {.layout-nrow}
+
+<div style="text-align:center;">
+
+```{r, fig.height=4, fig.width=6}
+load("mod/tune/knn_tune.RData")
+load("mod/fit/knn_fit.RData")
+
+autoplot(knn_tune_res)
+```
+</div>
+
+```{r}
+knn_para <- knn_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(over_ratio, neighbors) |> 
+  kable() |> 
+  kable_styling(font_size = 26)
+
+knn_para
+```
+
+:::
+
+## Matrice de confusion
+
+```{r}
+tab_knn <- knn_fit |> collect_predictions()
+
+knn_conf_mat <- tab_knn  |> 
+  conf_mat(stroke, .pred_class) 
+
+knn_conf_matrix <- as.matrix(knn_conf_mat$table) 
+
+colnames(knn_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(knn_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+kable(knn_conf_matrix, align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+## Courbe ROC
+
+```{r}
+knn_fit |> collect_predictions() |> roc_curve(stroke, .pred_1) |> autoplot()
+```
+
+## Performance globale
+
+```{r}
+tab_res(tab_knn, "binary") |> kable()
+```
+
+# Naive Bayes
+
+## Spécification et recette du modèle
+
+```{r, echo=TRUE}
+bayes_mod <- naive_Bayes(smoothness = tune(), Laplace = 1) |> 
+  set_engine("naivebayes") |> 
+  set_mode("classification")
+
+rec_bayes <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |> 
+  step_smote(stroke, over_ratio = tune(), neighbors = tune()) 
+```
+
+## Optimisation ds hyperparamètres
+
+::: {.layout-nrow}
+
+<div style="text-align:center;">
+
+```{r, fig.height=4, fig.width=6}
+load("mod/tune/bayes_tune.RData")
+load("mod/fit/bayes_fit.RData")
+
+best_neighbors <- bayes_tune_res |> 
+  select_best(metric = "recall") |> 
+  pull(neighbors)
+
+bayes_tune_res |> 
+  filter_parameters(neighbors == best_neighbors) |> 
+  autoplot(metric = "recall")
+```
+</div>
+
+```{r}
+bayes_para <- bayes_tune_res |> 
+  show_best(metric = "recall", n = 1) |> 
+  dplyr::select(over_ratio, neighbors, smoothness) |> 
+  kable() |> 
+  kable_styling(font_size = 26)
+
+bayes_para
+```
+
+:::
+
+## Matrice de confusion
+
+```{r}
+tab_bayes <- bayes_fit |> collect_predictions()
+
+bayes_conf_mat <- tab_bayes  |> 
+  conf_mat(stroke, .pred_class)
+
+bayes_conf_matrix <- as.matrix(bayes_conf_mat$table)
+
+colnames(bayes_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(bayes_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(bayes_conf_matrix, align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+## Courbe ROC
+
+```{r}
+bayes_fit |> collect_predictions() |> roc_curve(stroke, .pred_1) |> autoplot()
+```
+
+## Performance globale
+
+```{r}
+tab_res(tab_bayes, "binary") |> kable()
+```
+
+# Support Vecteur Machine Linear
+
+## Spécification et recette du modèle
+
+```{r, echo = TRUE}
+svm_linear_mod <- svm_linear() |>
+  set_mode("classification") |>
+  set_engine("kernlab") |> 
+  set_args(cost = tune())
+
+rec_svml <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors())  |> 
+  step_smote(stroke, over_ratio = tune(), neighbors = tune())  
+```
+
+## Optimisation des hyperparammètres
+
+::: {.layout-nrow}
+
+
+<div style="text-align:center;">
+
+```{r, fig.height=4, fig.width=6}
+load("mod/tune/svml_tune.RData")
+load("mod/fit/svml_fit.RData")
+
+best_neighbors_svml <- svml_tune_res |> 
+  select_best(metric = "recall") |> 
+  pull(neighbors)
+
+svml_tune_res |> 
+  filter_parameters(neighbors == best_neighbors_svml) |> 
+  autoplot(metric = "recall")
+```
+</div>
+
+```{r}
+svml_para <- svml_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(over_ratio, neighbors, cost) |> 
+  kable() |> 
+  kable_styling(font_size = 26)
+
+svml_para
+```
+
+:::
+
+## Matrice de confusion
+
+```{r}
+tab_svml <- svml_fit |> collect_predictions()
+
+svml_conf_mat <- tab_svml  |> 
+  conf_mat(stroke, .pred_class) 
+
+svml_conf_matrix <- as.matrix(svml_conf_mat$table) 
+
+colnames(svml_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(svml_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+kable(svml_conf_matrix, align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+
+## Courbe ROC
+
+```{r}
+svml_fit |> collect_predictions() |> roc_curve(stroke, .pred_1) |> autoplot()
+```
+
+
+## Performance globale
+
+```{r}
+tab_res(tab_svml, "binary") |> kable()
+```
+
+# Support Vecteur Machine Radial
+
+## Spécification et recette du modèle
+
+```{r, echo = TRUE}
+svmr_mod <- svm_rbf() |>
+  set_mode("classification") |>
+  set_engine("kernlab") |>
+  set_args(cost = tune(), rbf_sigma = tune())
+
+rec_svmr <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |> 
+  step_dummy(all_nominal_predictors()) |> 
+  step_smote(stroke, over_ratio = tune(), neighbors = 5) 
+```
+
+## Optimisation des hyperparammètres
+
+::: {.layout-nrow}
+
+<div style="text-align:center;">
+
+```{r, fig.height=4, fig.width=6}
+load("mod/tune/svmr_tune.RData")
+load("mod/fit/svmr_fit.RData")
+
+svmr_best <- svmr_tune_res |> select_best(metric = "recall")
+
+svmr_tune_res |> 
+  filter_parameters(cost == svmr_best$cost) |> 
+  autoplot(metric = "recall") +
+  ggplot2::facet_null()
+```
+</div>
+
+```{r}
+svmr_para <- svmr_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(cost, rbf_sigma) |> 
+  kable() |> 
+  kable_styling(font_size = 26)
+
+svmr_para
+```
+
+:::
+
+
+## Matrice de confusion
+
+```{r}
+tab_svmr <- svmr_fit |> collect_predictions()
+
+svmr_conf_mat <- tab_svmr |> 
+  conf_mat(stroke, .pred_class) 
+
+svmr_conf_matrix <- as.matrix(svmr_conf_mat$table) 
+
+colnames(svmr_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(svmr_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(svmr_conf_matrix, align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+## Courbe ROC
+
+```{r}
+svmr_fit |> collect_predictions() |> roc_curve(stroke, .pred_1) |> autoplot()
+```
+
+## Performance globale
+
+```{r}
+tab_res(tab_svmr, "binary") |> kable()
+```
+
+# Decision Tree
+
+## Spécification et recette du modèle
+
+```{r, echo=TRUE}
+dec_tree_mod <- decision_tree(tree_depth = 4, cost_complexity = 0.00001) |> 
+  set_mode("classification") |> 
+  set_engine("rpart")
+
+rec_dec_tree <- data_train |>
+  recipe(stroke ~ ., strata = stroke) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |> 
+  step_smote(stroke, over_ratio = tune(), neighbors = tune()) 
+```
+
+## Optimisation des hyperparamètres
+
+::: {.layout-nrow}
+
+<div style="text-align:center;">
+
+```{r,  fig.height=4, fig.width=6}
+load("mod/tune/dec_tree_tune.RData")
+load("mod/fit/dec_tree_fit.RData")
+
+dec_tree_tune_res |>
+  autoplot(metric = "recall") +
+  ggplot2::facet_null()
+```
+
+</div>
+
+```{r}
+dec_tree_para <- dec_tree_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(over_ratio, neighbors) |> 
+  kable() |> 
+  kable_styling(font_size = 26)
+
+dec_tree_para
+```
+
+:::
+
+## L'arbre
+
+```{r}
+dec_tree_fit |> 
+  extract_fit_engine() |> 
+  rpart.plot::prp(type = 0, extra = 1, split.box.col = "lightblue",
+                  roundint = FALSE)
+```
+
+## Matrice de confusion
+
+```{r}
+tab_dec_tree <- dec_tree_fit |> collect_predictions()
+
+dec_tree_conf_mat <- tab_dec_tree |> 
+  conf_mat(stroke, .pred_class) 
+
+dec_tree_conf_matrix <- as.matrix(dec_tree_conf_mat$table) 
+
+colnames(dec_tree_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(dec_tree_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(dec_tree_conf_matrix, align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+## Courbe ROC
+
+```{r}
+dec_tree_fit |> collect_predictions() |> roc_curve(stroke, .pred_1) |> autoplot()
+```
+
+## Performance globale
+
+```{r}
+tab_res(tab_dec_tree, "binary") |> kable()
+```
+
+
+
+# Random Forest
+
+## Spécification et recette du modèle
+
+```{r, echo = TRUE}
+rf_mod <- rand_forest(mtry = tune(), trees = tune(), min_n = tune()) |>
+  set_engine("ranger", importance = "impurity") |>
+  set_mode("classification")
+
+rf_rec <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_smote(stroke, over_ratio = 1, neighbors = 5, skip = TRUE)
+```
+
+## Optimisation des hyperparammètres
+
+::: {.layout-nrow}
+
+<div style="text-align:center;">
+
+```{r, , fig.height=4, fig.width=6}
+load("mod/tune/rf_tune.RData")
+load("mod/fit/rf_fit.RData")
+
+rf_tune_res |> 
+  autoplot(metric = "recall") +
+  ggplot2::facet_null()
+```
+</div>
+
+```{r}
+rf_para <- rf_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(mtry, trees, min_n) |> 
+  kable() |> 
+  kable_styling(font_size = 26)
+
+rf_para
+```
+:::
+
+## Importance des variables
+
+```{r}
+rf_extracted <- extract_fit_parsnip(rf_fit$.workflow[[1]])
+
+rf_extracted$fit$variable.importance |> 
+  as.data.frame() |> 
+  tibble::rownames_to_column("variable") |> 
+  dplyr::rename(importance = 2) |> 
+  dplyr::arrange(desc(importance)) -> var_imp_rf
+
+var_imp_rf |> 
+  slice_max(importance, n = 15) |> 
+  ggplot(aes(x = reorder(variable, importance), y = importance)) +
+  geom_col(fill = "#c79200") +
+  coord_flip() +
+  labs(y = "Importance",
+       x = NULL) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    axis.text = element_text(size = 12)
+  )
+```
+
+
+## Matrice de confusion
+
+```{r}
+tab_rf <- rf_fit |> collect_predictions()
+
+rf_conf_mat <- tab_rf |> 
+  conf_mat(stroke, .pred_class) 
+
+rf_conf_matrix <- as.matrix(rf_conf_mat$table) 
+
+colnames(rf_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(rf_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(rf_conf_matrix, align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+
+## Courne ROC
+
+```{r}
+rf_fit |> collect_predictions() |> roc_curve(stroke, .pred_1) |> autoplot()
+```
+
+## Performance globale
+
+```{r}
+tab_res(tab_rf, "binary") |> kable()
+```
+
+# Boosting
+
+## Spécification et recette du modèle
+
+```{r, echo = TRUE}
+boost_mod <- boost_tree(
+  trees = tune(),              
+  tree_depth = tune(),        
+  learn_rate = tune()         
+) |> 
+  set_mode("classification") |>
+  set_engine("xgboost")
+
+boost_rec <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |> 
+  step_smote(stroke, over_ratio = 0.8, neighbors = 5)
+```
+
+
+## Optimisation des hyperparamètres
+
+::: {.layout-nrow}
+
+<div style="text-align:center;">
+
+```{r, , fig.height=4, fig.width=6}
+load("mod/tune/boost_tune.RData")
+load("mod/fit/boost_fit.RData")
+
+boost_tune_res |> 
+  autoplot(metric = "recall") + 
+  ggplot2::facet_null()
+```
+</div>
+
+```{r}
+boost_para <- boost_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(tree_depth, trees, learn_rate) |> 
+  kable() |> 
+  kable_styling(font_size = 26)
+
+boost_para
+```
+
+:::
+
+## Importance des variables
+
+```{r}
+boost_extracted <- extract_fit_parsnip(boost_fit$.workflow[[1]])
+
+var_imp_boost <- xgboost::xgb.importance(model = boost_extracted$fit) |> 
+  as_tibble() |> 
+  dplyr::rename(variable = Feature, importance = Gain) |> 
+  arrange(desc(importance))
+
+var_imp_boost |> 
+  slice_max(importance, n = 15) |> 
+  ggplot(aes(x = reorder(variable, importance), y = importance)) +
+  geom_col(fill = "#c79200") +
+  coord_flip() +
+  labs(y = "Importance",
+       x = NULL) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    axis.text = element_text(size = 12)
+  )
+```
+
+
+## Matrice de confusion
+
+```{r}
+tab_boost <- boost_fit |> collect_predictions()
+tab_boost$.pred_class <- factor(tab_boost$.pred_class, levels = c(1, 0))
+tab_boost$stroke <- factor(tab_boost$stroke, levels = c(1, 0))
+
+boost_conf_mat <- tab_boost |> 
+  conf_mat(stroke, .pred_class) 
+
+boost_conf_matrix <- as.matrix(boost_conf_mat$table) 
+
+colnames(boost_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(boost_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(boost_conf_matrix, align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+## Courne ROC
+
+```{r}
+boost_fit |> collect_predictions() |> roc_curve(stroke, .pred_1) |> autoplot()
+```
+
+## Performance globale 
+
+```{r}
+tab_res(tab_boost, "binary") |> kable()
+```
+
+# Modèle le plus performant
+
+## Courbes ROC
+
+```{r}
+lda_roc <- lda_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "LDA")
+
+svml_roc <- svml_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "SVM Linéaire")
+
+svmr_roc <- svmr_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "SVM Radial")
+
+knn_roc <- knn_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "KNN")
+
+bayes_roc <- bayes_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "Naive Bayes")
+
+dec_tree_roc <- dec_tree_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "Decision Tree")
+
+rf_roc <- rf_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "Random Forest")
+
+boost_roc <- boost_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "Boosting")
+
+roc_all <- bind_rows(lda_roc, svml_roc, svmr_roc, knn_roc, bayes_roc, dec_tree_roc, rf_roc, boost_roc) 
+
+ggplot(roc_all, aes(x = 1 - specificity, y = sensitivity, color = model)) +
+  geom_path(linewidth = 0.8) +
+  geom_abline(lty = 2, color = "red") +
+  labs(x = "1 - spécificité",
+    y = "sensitivity",
+    color = "Modèles"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    legend.position = "right",
+    plot.title = element_text(face = "bold", size = 18)
+  )
+```
+
+## Performances des modèles
+
+```{r}
+all_metrics_long <- bind_rows(
+  tab_res(collect_predictions(lda_fit), "binary") |> mutate(model = "LDA"),
+  tab_res(collect_predictions(knn_fit), "binary") |> mutate(model = "KNN"),
+  tab_res(collect_predictions(bayes_fit), "binary") |> mutate(model = "Naive Bayes"),
+  tab_res(collect_predictions(svmr_fit), "binary") |> mutate(model = "SVM Radial"),
+  tab_res(collect_predictions(svml_fit), "binary") |> mutate(model = "SVM Linéaire"),
+  tab_res(collect_predictions(dec_tree_fit), "binary") |> mutate(model = "Decision Tree"),
+  tab_res(collect_predictions(rf_fit), "binary") |> mutate(model = "Random Forest"),
+  tab_res(collect_predictions(boost_fit), "binary") |> mutate(model = "Boosting")
+)
+
+all_metrics_wide <- all_metrics_long |> 
+  dplyr::select(-.estimator) |> 
+  tidyr::pivot_wider(names_from = .metric, values_from = .estimate)
+
+auc_macro <- bind_rows(
+  roc_auc(collect_predictions(lda_fit), stroke, .pred_1, .pred_0, estimator = "macro_weighted") |> mutate(model = "LDA"),
+  roc_auc(collect_predictions(knn_fit), stroke, .pred_1, .pred_0, estimator = "macro_weighted") |> mutate(model = "KNN"),
+  roc_auc(collect_predictions(bayes_fit), stroke, .pred_1, .pred_0, estimator = "macro_weighted") |> mutate(model = "Naive Bayes"),
+  roc_auc(collect_predictions(svmr_fit), stroke, .pred_1, .pred_0, estimator = "macro_weighted") |> mutate(model = "SVM Radial"),
+  roc_auc(collect_predictions(svml_fit), stroke, .pred_1, .pred_0, estimator = "macro_weighted") |> mutate(model = "SVM Linéaire"),
+  roc_auc(collect_predictions(dec_tree_fit), stroke, .pred_1, .pred_0, estimator = "macro_weighted") |> mutate(model = "Decision Tree"),
+  roc_auc(collect_predictions(rf_fit), stroke, .pred_1, .pred_0, estimator = "macro_weighted") |> mutate(model = "Random Forest"),
+  roc_auc(collect_predictions(boost_fit), stroke, .pred_1, .pred_0, estimator = "macro_weighted") |> mutate(model = "Boosting")
+) |> 
+  dplyr::select(model, roc_auc = .estimate)
+
+
+final_metrics <- dplyr::left_join(all_metrics_wide, auc_macro, by = "model")
+final_metrics_clean <- final_metrics |> 
+  dplyr::select(-roc_auc.y) |> 
+  dplyr::rename(roc_auc = roc_auc.x)
+
+final_metrics_clean |> 
+  dplyr::arrange(desc(recall)) |> 
+  kable(digits = 1) |> 
+  kable_styling(font_size = 27.5, full_width = TRUE)
+```
+
+
+# Conclusion
+
+# Merci pour votre attention
+
+
+
+
