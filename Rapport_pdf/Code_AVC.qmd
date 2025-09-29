@@ -1,0 +1,1042 @@
+---
+title: "Code_projet"
+format: html
+editor: visual
+author: "Iruomachi IRUOMAH et Yann BROCHET"
+---
+
+# Classification supervisée : Prédire un AVC
+
+# Mise en place et description de la base de données
+
+```{r, packages}
+library(naniar)
+library(knitr)
+library(dbplyr)
+library(ggplot2)
+library(tidyverse)
+library(tidymodels)
+library(smotefamily)
+library(patchwork) 
+library(themis)
+library(discrim)
+library(doParallel)
+library(naivebayes)
+library(xgboost)
+library(future)
+library(parsnip)
+library(tune)
+# Des packages peuvent rentrer en conflit, par conséquent, nous avons du changer la syntaxe de quelques fonctions.
+```
+
+```{r, fonctions}
+pourcent <- function(x){
+  x*100
+}
+
+tab_res <- function(x, estim) {
+  
+  metrics <- metric_set(accuracy, f_meas, recall, precision, specificity)
+  
+  auc <- metric_set(roc_auc)
+  
+  rocauc <- x  |> 
+    roc_auc(truth = stroke, 
+            .pred_1, .pred_0,
+            estimator = "macro_weighted")
+  
+  
+  tab <- x |> 
+    metrics(truth = stroke, 
+            estimate = c(.pred_class), 
+            estimator = estim) |> 
+    add_row(rocauc)
+  
+  accuracy_value <- tab |> 
+    filter(.metric == "accuracy") |> 
+    pull(.estimate)
+  
+  error <- tibble(
+    .metric = "error",
+    .estimator = estim,
+    .estimate = 1 - accuracy_value
+  )
+  
+  
+  tab <- bind_rows(tab, error)
+  
+  tab$.estimate <- tab$.estimate |> round(3) |> pourcent()
+  
+  tab
+}
+```
+
+```{r, Code pour paralléliser}
+#num_cores <- parallel::detectCores(logical = FALSE)
+#registerDoParallel(cores = num_cores - 1)
+#stopImplicitCluster()
+```
+
+```{r, dataframe}
+df <- read.table("data/healthcare-dataset-stroke-data.csv",
+                 sep = ",",
+                 header = TRUE,
+                 stringsAsFactors = TRUE)[-1]
+df$bmi <- ifelse(df$bmi == "N/A", NA, df$bmi)
+
+df <- df |> na.omit() # peu de NA
+
+df <- df[df$gender != "Other", ]
+
+df$gender <- df$gender |> as.character() |> as.factor()
+
+df$stroke <- df$stroke |> as.factor()
+
+df$bmi  <- df$bmi |> as.numeric()
+
+df$stroke <- factor(df$stroke, levels = c("1", "0")) # Ma classe positive était inversée
+```
+
+## Variable à prédire
+
+```{r, Distribution variable à prédire}
+ggplot(df, aes(x=stroke)) +
+  geom_bar(fill = "steelblue", color = "black") +
+  labs(title = "Fréquence d'apparition", x = "stroke", y = "Effectif") +
+  theme_minimal()
+```
+
+```{r, Description des variables explicatives}
+variable_info <- data.frame(
+  Variable = c("gender", "age", "hypertension", "heart_disease", "ever_married",
+               "work_type", "Residence_type", "avg_glucose_level", "bmi", "smoking_status"),
+  Type = c("factor", "numeric", "integer", "integer", "factor",
+           "factor", "factor", "numeric", "integer", "factor"),
+  Description = c("Sexe de l'individu", 
+                  "Âge de l'individu",
+                  "Hypertension (0 = non, 1 = oui)",
+                  "Maladie cardiaque (0 = non, 1 = oui)",
+                  "Marié(e) ou non",
+                  "Type de travail",
+                  "Zone rural ou urbain",
+                  "Niveau moyen de glucose",
+                  "Indice de masse corporelle (BMI)",
+                  "Statut de fumeur"))
+  
+kable(variable_info, caption = "Description des variables")
+```
+
+## Variables quantitatives
+
+```{r, Test de student sur variables quanti}
+test_age <- t.test(age ~ stroke, data = df)
+test_glucose <- t.test(avg_glucose_level ~ stroke, data = df)
+test_bmi <- t.test(bmi ~ stroke, data = df)
+
+results <- data.frame(
+  Variable = c("Age", "Avg Glucose Level", "BMI"),
+  p_value = c(test_age$p.value, test_glucose$p.value, test_bmi$p.value)
+)
+
+print(results) 
+```
+
+## Variables qualitatives
+
+### Proportions des variables qualitatives
+
+```{r, grille des variables quali}
+p1 <- ggplot(df, aes(x=gender, fill = stroke)) + geom_bar(color = "black") + labs(title = "Gender") + theme_minimal() 
+p2 <- ggplot(df, aes(x=ever_married, fill = stroke)) + geom_bar(color = "black") + labs(title = "Ever Married") + theme_minimal()
+p3 <- ggplot(df, aes(x=work_type, fill = stroke)) + geom_bar(color = "black") + labs(title = "Work Type") + theme_minimal()
+p4 <- ggplot(df, aes(x=Residence_type, fill = stroke)) + geom_bar(color = "black") + labs(title = "Residence Type") + theme_minimal()
+p5 <- ggplot(df, aes(x=smoking_status, fill = stroke)) + geom_bar(color = "black") + labs(title = "Smoking Status") + theme_minimal()
+p6 <- ggplot(df, aes(x=hypertension), fill = stroke) + geom_bar(color = "black") + labs(title = "hypertension") + theme_minimal()
+p7 <- ggplot(df, aes(x=heart_disease), fill = stroke) + geom_bar(color = "black") + labs(title = "heart_disease") + theme_minimal()
+
+
+(p1 | p2 ) / (p3 | p4 ) / (p5 | p6 ) / p7 
+```
+
+### Test Chi\^2
+
+```{r, Test Chi^2}
+test_gender <- chisq.test(table(df$gender, df$stroke))
+test_ever_married <- chisq.test(table(df$ever_married, df$stroke))
+test_work_type <- chisq.test(table(df$work_type, df$stroke))
+test_residence_type <- chisq.test(table(df$Residence_type, df$stroke))
+test_smoking_status <- chisq.test(table(df$smoking_status, df$stroke))
+test_hypertension <- chisq.test(table(df$hypertension, df$stroke))
+test_heart_disease <- chisq.test(table(df$heart_disease, df$stroke))
+
+
+results <- data.frame(
+  Variable = c("Gender", "Ever Married", "Work Type", "Residence Type", "Smoking Status", 
+               "Hypertension", "Heart Disease"),
+  p_value = c(test_gender$p.value, test_ever_married$p.value, test_work_type$p.value, 
+              test_residence_type$p.value, test_smoking_status$p.value,
+              test_hypertension$p.value, test_heart_disease$p.value)
+)
+
+kable(results, caption = "Résultats des tests du chi2 pour les variables binaires")
+```
+
+## Préparation des données
+
+### Colinéarité
+
+```{r, Colinéarité}
+corrplot::corrplot(cor(df[,-c(1,3,4,5,6,7,10,11)]), 
+                   method = "color",
+                   col = colorRampPalette(c("blue", "white", "red"))(200),
+                   type = "upper",
+                   diag = FALSE,
+                   tl.col = "black",
+                   addCoef.col = "black")
+```
+
+### Découpage des données
+
+```{r, Découpage des données}
+split_data <- initial_split(df, prop = 3/4, strata = stroke)
+
+data_train <- split_data |> training()
+
+df_folds <- vfold_cv(data_train, v = 10,strata = stroke) 
+```
+
+# Tous nos modèles
+
+## LDA
+
+```{r, LDA}
+lda_mod <- discrim_linear() |>
+  set_engine("MASS") |> 
+  set_mode("classification")
+
+rec_lda <- recipe(stroke ~ ., data = data_train) |> 
+  step_center(all_numeric_predictors()) |>  
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |> 
+  step_smote(stroke, over_ratio = tune(), neighbors = tune()) 
+  
+lda_wf <- workflow() |> add_model(lda_mod) |> add_recipe(rec_lda)
+
+lda_grid <- grid_regular(over_ratio(),
+                         neighbors(),
+                         levels = 10)
+
+system.time(
+  tune_res_lda <- tune_grid(lda_wf,
+                          resamples = df_folds,
+                          grid = lda_grid,
+                          metrics = metric_set(recall))
+)
+
+autoplot(tune_res_lda)
+
+lda_best <- tune_res_lda |> select_best(metric="recall")
+
+lda_final_wf <- lda_wf |> finalize_workflow(lda_best)
+
+lda_fit <- lda_final_wf |> last_fit(split_data)
+
+tab_lda <- lda_fit |> collect_predictions()
+
+tab_lda |> conf_mat(stroke,.pred_class)
+
+lda_fit |> collect_predictions() |> roc_curve(stroke, .pred_0) |> autoplot()
+
+tab_res(tab_lda, "binary")
+```
+
+### Code utilisé dans le diapo
+
+```{r, Tableau des meilleurs paramètres}
+lda_para <- tune_res_lda |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(over_ratio, neighbors) |> 
+  kable() |> 
+  kable_styling(font_size = 26)
+
+lda_para
+```
+
+```{r, Matrice de confusion}
+tab_lda <- lda_fit |> collect_predictions()
+
+lda_conf_mat <- tab_lda |> 
+  conf_mat(stroke, .pred_class) 
+
+lda_conf_matrix <- as.matrix(lda_conf_mat$table) 
+
+colnames(lda_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(lda_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(lda_conf_matrix, caption = "Matrice de confusion", align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+## KNN
+
+```{r, KNN}
+knn_mod <- nearest_neighbor() |>
+  set_mode("classification") |>
+  set_engine("kknn") |>
+  set_args(neighbors = tune())
+
+rec_knn <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |> 
+  step_smote(stroke, over_ratio = tune())
+
+knn_wf <- workflow() |>
+  add_model(knn_mod) |>
+  add_recipe(rec_knn)
+
+knn_grid <- grid_regular(over_ratio(),
+                          neighbors(range = c(1,50)),
+                          levels = 5)
+
+system.time(
+  knn_tune_res <- tune_grid(
+    knn_wf,
+    resamples = df_folds,
+    grid = knn_grid,
+    metrics = metric_set(recall),
+    control = control_grid(parallel_over = "everything")
+  )
+)
+
+autoplot(knn_tune_res)
+
+knn_best <- knn_tune_res |> select_best(metric = "recall")
+
+knn_final_wf <- knn_wf |> finalize_workflow(knn_best) 
+
+knn_fit <- knn_final_wf |> last_fit(split_data)
+
+tab_knn <- knn_fit |> collect_predictions()
+
+tab_knn |> conf_mat(stroke,.pred_class)
+
+knn_fit |> collect_predictions() |> roc_curve(stroke, .pred_1) |> autoplot()
+
+tab_res(tab_knn, "binary")
+```
+
+### Code utilisé dans le diapo
+
+```{r, Tableau meilleurs paramètres}
+knn_para <- knn_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(over_ratio, neighbors) |> 
+  kable(caption = "Meilleurs paramètres du SVM à noyau radial") |> 
+  kable_styling(font_size = 26)
+
+knn_para
+```
+
+```{r, Matrice de confusion}
+tab_knn <- knn_fit |> collect_predictions()
+
+knn_conf_mat <- tab_knn  |> 
+  conf_mat(stroke, .pred_class) 
+
+knn_conf_matrix <- as.matrix(knn_conf_mat$table) 
+
+colnames(knn_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(knn_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+kable(knn_conf_matrix, caption = "Matrice de confusion", align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+## Naive Bayes
+
+```{r, Naive Bayes}
+bayes_mod <- naive_Bayes(smoothness = tune(), Laplace = 1) |> 
+  set_engine("naivebayes") |> 
+  set_mode("classification")
+
+rec_bayes <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |> 
+  step_smote(stroke, over_ratio = tune(), neighbors = tune()) 
+
+bayes_wf <- workflow() |>
+  add_model(bayes_mod) |>
+  add_recipe(rec_bayes)
+
+bayes_grid <- grid_regular(over_ratio(),
+                         neighbors(range = c(1,50)),
+                         smoothness(),
+                         levels = 5)
+
+
+system.time(
+  bayes_tune_res <- tune_grid(
+    bayes_wf,
+    resamples = df_folds,
+    grid = bayes_grid,
+    metrics = metric_set(recall),
+    control = control_grid(parallel_over = "everything")
+  )
+)
+
+bayes_best <- bayes_tune_res |> select_best(metric = "recall")
+
+bayes_final_wf <- bayes_wf |> finalize_workflow(bayes_best) 
+
+bayes_fit <- bayes_final_wf |> last_fit(split_data)
+
+tab_bayes <- bayes_fit |> collect_predictions()
+
+tab_bayes |> conf_mat(stroke,.pred_class)
+
+bayes_fit |> collect_predictions() |> roc_curve(stroke, .pred_1) |> autoplot()
+
+tab_res(tab_bayes, "binary")
+
+```
+
+### Code utilisé dans le diapo
+
+```{r, Graphique paramètre}
+best_neighbors <- bayes_tune_res |> 
+  select_best(metric = "recall") |> 
+  pull(neighbors)
+
+bayes_tune_res |> 
+  filter_parameters(neighbors == best_neighbors) |> 
+  autoplot(metric = "recall")
+```
+
+```{r, Tableau des meilleurs paramètres}
+bayes_para <- bayes_tune_res |> 
+  show_best(metric = "recall", n = 1) |> 
+  dplyr::select(over_ratio, neighbors, smoothness) |> 
+  kable(caption = "Les meilleurs paramètres") |> 
+  kable_styling(font_size = 26)
+
+bayes_para
+```
+
+```{r, Matrice de confusion}
+tab_bayes <- bayes_fit |> collect_predictions()
+
+bayes_conf_mat <- tab_bayes  |> 
+  conf_mat(stroke, .pred_class)
+
+bayes_conf_matrix <- as.matrix(bayes_conf_mat$table)
+
+colnames(bayes_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(bayes_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(bayes_conf_matrix, caption = "Matrice de confusion", align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+## SVML
+
+```{r, SVML}
+svm_linear_mod <- svm_linear() |>
+  set_mode("classification") |>
+  set_engine("kernlab") |> 
+  set_args(cost = tune())
+
+rec_svml <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors())  |> 
+  step_smote(stroke, over_ratio = tune(), neighbors = tune()) 
+
+svm_linear_wf <- workflow() |>
+  add_model(svm_linear_mod) |>
+  add_recipe(rec_svml)
+
+svml_grid <- grid_regular(over_ratio(),
+                         cost(),
+                         neighbors(),
+                         levels = 5)
+
+
+system.time(
+  svml_tune_res <- tune_grid(
+    svm_linear_wf,
+    resamples = df_folds,
+    grid = svml_grid,
+    metrics = metric_set(recall),
+    control = control_grid(parallel_over = "everything")
+  )
+)
+
+
+svml_best <- select_best(svml_tune_res, metric = "recall")
+
+svml_final_wf <- svm_linear_wf |> finalize_workflow(svml_best) 
+
+svml_fit <- svml_final_wf |> last_fit(split_data)
+
+tab_svml <- svml_fit |> collect_predictions()
+
+tab_svml |> conf_mat(stroke,.pred_class)
+
+svml_fit |> collect_predictions() |> roc_curve(stroke, .pred_1) |> autoplot()
+
+tab_res(tab_svml, "binary")
+```
+
+### Code utilisé dans le diapo
+
+```{r, Graphique paramètre}
+best_neighbors_svml <- svml_tune_res |> 
+  select_best(metric = "recall") |> 
+  pull(neighbors)
+
+svml_tune_res |> 
+  filter_parameters(neighbors == best_neighbors_svml) |> 
+  autoplot(metric = "recall")
+```
+
+```{r, Tableau des meilleurs paramètres}
+svml_para <- svml_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(over_ratio, neighbors, cost) |> 
+  kable(caption = "Les meilleurs paramètres du SVM Linéaire") |> 
+  kable_styling(font_size = 26)
+
+svml_para
+```
+
+```{r, Matrice de confusion}
+tab_svml <- svml_fit |> collect_predictions()
+
+svml_conf_mat <- tab_svml  |> 
+  conf_mat(stroke, .pred_class) 
+
+svml_conf_matrix <- as.matrix(svml_conf_mat$table) 
+
+colnames(svml_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(svml_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+kable(svml_conf_matrix, caption = "Matrice de confusion", align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+## SVMR
+
+```{r, SVMR}
+svmr_mod <- svm_rbf() |>
+  set_mode("classification") |>
+  set_engine("kernlab") |>
+  set_args(cost = tune(), rbf_sigma = tune())
+
+rec_svmr <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |> 
+  step_dummy(all_nominal_predictors()) |> 
+  step_smote(stroke, over_ratio = tune(), neighbors = 5) 
+  
+
+svmr_wf <- workflow() |>
+  add_model(svmr_mod) |>
+  add_recipe(rec_svmr)
+
+svmr_grid <- grid_regular(
+  cost(range = c(-5, 5)),
+  rbf_sigma(range = c(-5, 5)),
+  over_ratio(range = c(0.5, 1)),
+  levels = 5
+)
+
+    system.time(
+      svmr_tune_res <- tune_grid(
+        svmr_wf,
+        resamples = df_folds,
+        grid = svmr_grid,
+        metrics = metric_set(recall),
+        control = control_grid(parallel_over = "everything")
+      )
+    )
+
+svmr_best <- svmr_tune_res |> select_best(metric = "recall")
+
+svmr_final_wf <- svmr_wf |> finalize_workflow(svmr_best) 
+
+svmr_fit <- svmr_final_wf |> last_fit(split_data)
+
+tab_svmr <-  svmr_fit |> collect_predictions()
+
+tab_svmr |> conf_mat(stroke,.pred_class)
+
+tab_res(tab_svmr, "binary")
+```
+
+### Code utilisé dans le diapo
+
+```{r, Graphique paramètre}
+svmr_tune_res |> 
+  filter_parameters(cost == svmr_best$cost) |> 
+  autoplot(metric = "recall") +
+  ggplot2::facet_null()
+```
+
+```{r, Tableau des meilleurs paramètres}
+svmr_para <- svmr_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(cost, rbf_sigma) |> 
+  kable(caption = "Meilleurs paramètres du SVM à noyau radial") |> 
+  kable_styling(font_size = 26)
+
+svmr_para
+```
+
+```{r, Matrice de confusion}
+tab_svmr <- svmr_fit |> collect_predictions()
+
+svmr_conf_mat <- tab_svmr |> 
+  conf_mat(stroke, .pred_class) 
+
+svmr_conf_matrix <- as.matrix(svmr_conf_mat$table) 
+
+colnames(svmr_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(svmr_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(svmr_conf_matrix, caption = "Matrice de confusion", align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+## Decision tree
+
+```{r, Decision tree}
+dec_tree_mod <- decision_tree(tree_depth = 4, cost_complexity = 0.00001) |> 
+  set_mode("classification") |> 
+  set_engine("rpart")
+
+rec_dec_tree <- data_train |>
+  recipe(stroke ~ ., strata = stroke) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |> 
+  step_smote(stroke, over_ratio = tune(), neighbors = tune()) 
+
+
+dec_tree_wf <- workflow() |>
+  add_model(dec_tree_mod) |>
+  add_recipe(rec_dec_tree)
+
+dec_tree_grid <- grid_regular(
+  over_ratio(range = c(0.5, 1)),
+  neighbors(range = c(2, 10)),
+  levels = 5
+)
+
+
+system.time(
+  dec_tree_tune_res <- tune_grid(
+    dec_tree_wf,
+    resamples = df_folds,
+    grid = dec_tree_grid,
+    metrics = metric_set(recall),
+    control = control_grid(parallel_over = "everything")
+  )
+)
+
+dec_tree_best <- dec_tree_tune_res |> select_best(metric = "recall")
+
+dec_tree_final_wf <- dec_tree_wf |> finalize_workflow(dec_tree_best) 
+
+dec_tree_fit <- dec_tree_final_wf |> last_fit(split_data)
+
+tab_dec_tree <- dec_tree_fit |> collect_predictions()
+
+tab_dec_tree |> conf_mat(stroke,.pred_class)
+
+dec_tree_fit |> collect_predictions() |> roc_curve(stroke, .pred_1) |> autoplot()
+
+tab_res(tab_dec_tree, "binary")
+
+dec_tree_fit |> 
+  extract_fit_engine() |> 
+  rpart.plot::prp(type = 0, extra = 1, split.box.col = "lightblue",
+                  roundint = FALSE)
+```
+
+### Code utilisé dans le diapo
+
+```{r, Graphique paramètre}
+dec_tree_tune_res |>
+  autoplot(metric = "recall") +
+  ggplot2::facet_null()
+```
+
+```{r, Tableau des meilleurs paramètres}
+dec_tree_para <- dec_tree_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(over_ratio, neighbors) |> 
+  kable(caption = "Meilleurs paramètres du SVM à noyau radial") |> 
+  kable_styling(font_size = 26)
+
+dec_tree_para
+```
+
+```{r, matrice de confusion}
+tab_dec_tree <- dec_tree_fit |> collect_predictions()
+
+dec_tree_conf_mat <- tab_dec_tree |> 
+  conf_mat(stroke, .pred_class) 
+
+dec_tree_conf_matrix <- as.matrix(dec_tree_conf_mat$table) 
+
+colnames(dec_tree_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(dec_tree_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(dec_tree_conf_matrix, caption = "Matrice de confusion", align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+## Random Forest
+
+```{r, Random Forest}
+rf_mod <- rand_forest(mtry = tune(), trees = tune(), min_n = tune()) |>
+  set_engine("ranger", importance = "impurity") |>
+  set_mode("classification")
+
+rf_rec <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_smote(stroke, over_ratio = 1, neighbors = 5, skip = TRUE)
+
+rf_wf <- workflow() |>
+  add_model(rf_mod) |>
+  add_recipe(rf_rec)
+
+mtry_range <- finalize(mtry(), data_train)
+
+rf_grid <- grid_regular(mtry_range,
+                       trees(),
+                       min_n(),
+                       levels = 5)
+
+
+
+system.time(
+  rf_tune_res <- tune_grid(
+    rf_wf,
+    resamples = df_folds,
+    grid = rf_grid,
+    metrics = metric_set(recall),
+    control = control_grid(parallel_over = "everything")
+  )
+)
+
+
+autoplot(rf_tune_res)
+
+rf_best <- rf_tune_res |> select_best(metric = "recall")
+
+rf_final_wf <- rf_wf |> finalize_workflow(rf_best) 
+
+rf_fit <- rf_final_wf |> last_fit(split_data)
+
+tab_rf <- rf_fit |> collect_predictions()
+
+tab_rf |> conf_mat(stroke,.pred_class)
+
+rf_fit |> collect_predictions() |> roc_curve(stroke, .pred_1) |> autoplot()
+
+tab_res(tab_rf, "binary")
+```
+
+### Code utilisé dans le diapo
+
+```{r, Graphique paramètre}
+rf_tune_res |> 
+  autoplot(metric = "recall") +
+  ggplot2::facet_null()
+```
+
+```{r, Tableau des meilleurs paramètres}
+rf_para <- rf_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(mtry, trees, min_n) |> 
+  kable(caption = "Meilleurs paramètres du SVM à noyau radial") |> 
+  kable_styling(font_size = 26)
+
+rf_para
+```
+
+```{r, Matrice de confusion}
+tab_rf <- rf_fit |> collect_predictions()
+
+rf_conf_mat <- tab_rf |> 
+  conf_mat(stroke, .pred_class) 
+
+rf_conf_matrix <- as.matrix(rf_conf_mat$table) 
+
+colnames(rf_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(rf_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(rf_conf_matrix, caption = "Matrice de confusion", align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+```{r, Tableau importance des variables}
+rf_extracted <- extract_fit_parsnip(rf_fit$.workflow[[1]])
+
+rf_extracted$fit$variable.importance |> 
+  as.data.frame() |> 
+  tibble::rownames_to_column("variable") |> 
+  dplyr::rename(importance = 2) |> 
+  dplyr::arrange(desc(importance)) -> var_imp_rf
+
+var_imp_rf |> 
+  slice_max(importance, n = 15) |> 
+  ggplot(aes(x = reorder(variable, importance), y = importance)) +
+  geom_col(fill = "#c79200") +
+  coord_flip() +
+  labs(title = "Importance des variables",
+       y = "Importance",
+       x = NULL) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    axis.text = element_text(size = 12)
+  )
+```
+
+## Boosting
+
+```{r, Boosting}
+boost_mod <- boost_tree(
+  trees = tune(),              
+  tree_depth = tune(),        
+  learn_rate = tune()         
+) |> 
+  set_mode("classification") |>
+  set_engine("xgboost")
+
+boost_rec <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |> 
+  step_smote(stroke, over_ratio = 0.8, neighbors = 5)
+
+boost_wf <- workflow() |>
+  add_model(boost_mod) |>
+  add_recipe(boost_rec)
+
+boost_grid <- grid_regular(
+  trees(range = c(100, 1000)),
+  tree_depth(range = c(3, 10)),
+  learn_rate(range = c(-3, -0.5)), 
+  levels = 5
+)
+
+
+boost_tune_res <- tune_grid(
+  boost_wf,
+  resamples = df_folds,
+  grid = boost_grid,
+  metrics = metric_set(recall),
+  control = control_grid(parallel_over = "everything", verbose = TRUE)
+)
+
+autoplot(boost_tune_res)
+
+boost_best <- boost_tune_res |> select_best(metric = "recall")
+
+boost_final_wf <- boost_wf |> finalize_workflow(boost_best) 
+
+boost_fit <- boost_final_wf |> last_fit(split_data)
+
+tab_boost <- boost_fit |> collect_predictions()
+
+tab_boost |> conf_mat(stroke,.pred_class)
+
+boost_fit |> collect_predictions() |> roc_curve(stroke, .pred_1) |> autoplot()
+
+tab_res(tab_boost, "binary")
+```
+
+### Code utilisé dans le diapo
+
+```{r, Graphique paramètres}
+boost_tune_res |> 
+  autoplot(metric = "recall") + 
+  ggplot2::facet_null()
+```
+
+```{r, Tableau des meilleurs paramètres}
+boost_para <- boost_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(tree_depth, trees, learn_rate) |> 
+  kable(caption = "Meilleurs paramètres du SVM à noyau radial") |> 
+  kable_styling(font_size = 26)
+
+boost_para
+```
+
+```{r, Matrice de confusion}
+tab_boost <- boost_fit |> collect_predictions()
+tab_boost$.pred_class <- factor(tab_boost$.pred_class, levels = c(1, 0))
+tab_boost$stroke <- factor(tab_boost$stroke, levels = c(1, 0))
+
+boost_conf_mat <- tab_boost |> 
+  conf_mat(stroke, .pred_class) 
+
+boost_conf_matrix <- as.matrix(boost_conf_mat$table) 
+
+colnames(boost_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(boost_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(boost_conf_matrix, caption = "Matrice de confusion", align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+```{r, Tableau importance des variables}
+boost_extracted <- extract_fit_parsnip(boost_fit$.workflow[[1]])
+
+var_imp_boost <- xgboost::xgb.importance(model = boost_extracted$fit) |> 
+  as_tibble() |> 
+  dplyr::rename(variable = Feature, importance = Gain) |> 
+  arrange(desc(importance))
+
+var_imp_boost |> 
+  slice_max(importance, n = 15) |> 
+  ggplot(aes(x = reorder(variable, importance), y = importance)) +
+  geom_col(fill = "#c79200") +
+  coord_flip() +
+  labs(title = "Importance des variables (Boosting)",
+       y = "Importance",
+       x = NULL) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    axis.text = element_text(size = 12)
+  )
+```
+
+# Conclusion
+
+## Les courbes ROC
+
+```{r, Les courbes ROC}
+lda_roc <- lda_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "LDA")
+
+svml_roc <- svml_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "SVM Linéaire")
+
+svmr_roc <- svmr_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "SVM Radial")
+
+knn_roc <- knn_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "KNN")
+
+bayes_roc <- bayes_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "Naive Bayes")
+
+dec_tree_roc <- dec_tree_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "Decision Tree")
+
+rf_roc <- rf_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "Random Forest")
+
+boost_roc <- boost_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "Boosting")
+
+roc_all <- bind_rows(lda_roc, svml_roc, svmr_roc, knn_roc, bayes_roc, dec_tree_roc, rf_roc, boost_roc)  
+
+
+ggplot(roc_all, aes(x = 1 - specificity, y = sensitivity, color = model)) +
+  geom_path(linewidth = 1.2) +
+  geom_abline(lty = 2, color = "red") +
+  labs(
+    title = "Courbes ROC comparées",
+    x = "1 - spécificité",
+    y = "sensibilité",
+    color = "Modèles"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    legend.position = "right",
+    plot.title = element_text(face = "bold", size = 18)
+  )
+```
+
+## Tableau final
+
+```{r, Tableau des modèles}
+all_metrics_long <- bind_rows(
+  tab_res(collect_predictions(lda_fit), "binary") |> mutate(model = "LDA"),
+  tab_res(collect_predictions(knn_fit), "binary") |> mutate(model = "KNN"),
+  tab_res(collect_predictions(bayes_fit), "binary") |> mutate(model = "Naive Bayes"),
+  tab_res(collect_predictions(svmr_fit), "binary") |> mutate(model = "SVM Radial"),
+  tab_res(collect_predictions(svml_fit), "binary") |> mutate(model = "SVM Linéaire"),
+  tab_res(collect_predictions(dec_tree_fit), "binary") |> mutate(model = "Decision Tree"),
+  tab_res(collect_predictions(rf_fit), "binary") |> mutate(model = "Random Forest"),
+  tab_res(collect_predictions(boost_fit), "binary") |> mutate(model = "Boosting")
+)
+
+all_metrics_wide <- all_metrics_long |> 
+  dplyr::select(-.estimator) |> 
+  tidyr::pivot_wider(names_from = .metric, values_from = .estimate)
+
+auc_macro <- bind_rows(
+  roc_auc(collect_predictions(lda_fit), stroke, .pred_1, .pred_0, estimator = "macro_weighted") |> mutate(model = "LDA"),
+  roc_auc(collect_predictions(knn_fit), stroke, .pred_1, .pred_0, estimator = "macro_weighted") |> mutate(model = "KNN"),
+  roc_auc(collect_predictions(bayes_fit), stroke, .pred_1, .pred_0, estimator = "macro_weighted") |> mutate(model = "Naive Bayes"),
+  roc_auc(collect_predictions(svmr_fit), stroke, .pred_1, .pred_0, estimator = "macro_weighted") |> mutate(model = "SVM Radial"),
+  roc_auc(collect_predictions(svml_fit), stroke, .pred_1, .pred_0, estimator = "macro_weighted") |> mutate(model = "SVM Linéaire"),
+  roc_auc(collect_predictions(dec_tree_fit), stroke, .pred_1, .pred_0, estimator = "macro_weighted") |> mutate(model = "Decision Tree"),
+  roc_auc(collect_predictions(rf_fit), stroke, .pred_1, .pred_0, estimator = "macro_weighted") |> mutate(model = "Random Forest"),
+  roc_auc(collect_predictions(boost_fit), stroke, .pred_1, .pred_0, estimator = "macro_weighted") |> mutate(model = "Boosting")
+) |> 
+  dplyr::select(model, roc_auc = .estimate)
+
+
+final_metrics <- dplyr::left_join(all_metrics_wide, auc_macro, by = "model")
+final_metrics_clean <- final_metrics |> 
+  dplyr::select(-roc_auc.y) |> 
+  dplyr::rename(roc_auc = roc_auc.x)
+
+final_metrics_clean |> 
+  dplyr::arrange(desc(recall)) |> 
+  kable(caption = "Performances des modèles avec AUC (issu de `tab_res`)", digits = 1) |> 
+  kable_styling(font_size = 18)
+```

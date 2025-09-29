@@ -1,0 +1,1184 @@
+---
+title: "\\textbf{Étude sur les AVC}"
+author: Iruomachi IRUOMAH, Yann BROCHET
+output: 
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    includes: 
+      in_header: style.tex
+header-includes:
+  - \renewcommand{\contentsname}{Sommaire}
+  - \usepackage{graphicx}
+  - \usepackage{fancyhdr}
+  - \pagestyle{fancy}
+  - \fancyhf{}
+  - \fancyfoot[C]{\thepage} 
+  - \fancyfoot[R]{\includegraphics[width=3cm]{image/téléchargement.png}}
+  - \renewcommand{\headrulewidth}{0pt}
+  - \renewcommand{\footrulewidth}{0.4pt} 
+
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+```
+
+```{r, packages}
+#| message: false
+library(naniar)
+library(knitr)
+library(dbplyr)
+library(ggplot2)
+library(tidyverse)
+library(tidymodels)
+library(smotefamily)
+library(patchwork) 
+library(themis)
+library(discrim)
+library(doParallel)
+library(naivebayes)
+library(xgboost)
+library(future)
+library(parsnip)
+library(tune)
+library(kableExtra)
+```
+
+```{r, dataframe}
+df <- read.table("data/healthcare-dataset-stroke-data.csv",
+                 sep = ",",
+                 header = TRUE,
+                 stringsAsFactors = TRUE)[-1]
+df$bmi <- ifelse(df$bmi == "N/A", NA, df$bmi)
+
+df <- df |> na.omit() # peu de NA
+
+df <- df[df$gender != "Other", ]
+
+df$gender <- df$gender |> as.character() |> as.factor()
+
+df$stroke <- df$stroke |> as.factor()
+
+df$bmi  <- df$bmi |> as.numeric()
+
+df$stroke <- factor(df$stroke, levels = c("1", "0")) # Ma classe positive était inversée
+```
+
+```{r, fonctions}
+pourcent <- function(x){
+  x*100
+}
+
+tab_res <- function(x, estim) {
+  
+  metrics <- metric_set(accuracy, f_meas, recall, precision, specificity)
+  auc <- metric_set(roc_auc)
+  
+  rocauc <- x |> 
+    roc_auc(truth = stroke, 
+            .pred_1, .pred_0,
+            estimator = "macro_weighted")
+  
+  tab <- x |> 
+    metrics(truth = stroke, 
+            estimate = .pred_class, 
+            estimator = estim) |> 
+    add_row(rocauc)
+  
+  accuracy_value <- tab |> 
+    filter(.metric == "accuracy") |> 
+    pull(.estimate)
+  
+  error <- tibble(
+    .metric = "error",
+    .estimate = 1 - accuracy_value
+  )
+  
+  tab <- bind_rows(tab, error)
+  
+  tab <- tab |> 
+    select(-.estimator) |> 
+    mutate(.estimate = round(.estimate, 3) |> pourcent())
+  
+  return(tab)
+}
+```
+
+
+\vspace{0.5cm}
+
+```{r, echo=FALSE, out.width="60%", fig.align='center'}
+knitr::include_graphics("image/téléchargement.png")
+```
+
+\newpage
+
+# Introduction
+
+\vspace{0.15cm}
+
+## Présentation du sujet
+
+Chaque année, environ **15 millions de personnes** dans le monde sont victimes d’un accident vasculaire cérébral (AVC). Il s’agit de la **première cause** de handicap acquis chez l’adulte et de la deuxième cause de mortalité à l’échelle mondiale, juste après les maladies cardiaques.
+
+En France, un **AVC** survient toutes les quatre minutes, ce qui témoigne de l’ampleur de ce problème de santé publique.
+
+**Plusieurs facteurs** de risque augmentent la probabilité de survenue d’un **AVC**. Parmi les principaux, on retrouve :
+
+- l’hypertension artérielle
+- le tabagisme et la consommation excessive d’alcool,
+- le diabète et l’obésité,
+- ainsi que le manque d’activité physique.
+
+\vspace{0.3cm}
+
+## Présentation des données
+
+Nous disposons d’un **ensemble de données** portant sur les **caractéristiques** d’individus ayant ou non été victimes d’un **accident vasculaire cérébral** (AVC).
+
+Initialement, la base comptait **5 110 observations** réparties sur **11 variables**. Après nettoyage et transformation des données, le nombre d’observations a été ramené à **4 908.**
+
+Parmi les variables, **3** sont quantitatives et **8** sont qualitatives.
+
+L’objectif principal de cette étude est de **développer un modèle** permettant de **prédire** la survenue d’un AVC à partir des **caractéristiques individuelles**.
+
+\vspace{0.15cm}
+
+Voici un aperçu ressemble la base de donnée : 
+
+\vspace{0.5cm}
+
+```{r, aperçu base de données}
+df |> select(1:7) |> head(n = 6) |>  kable() |>  kable_styling(position = "center")
+```
+
+
+## Analyse descriptive
+
+\vspace{0.2cm}
+
+### Distribution de la variable à prédire
+
+\vspace{0.2cm}
+
+La variable que nous cherchons à prédire est **stroke** : si sa valeur est 1, cela signifie que l’individu a été victime d’un AVC ; sinon, il ne l’a pas été.
+
+```{r, Distribution variable à prédire, fig.width=2, fig.height=2, fig.align='center'}
+ggplot(df, aes(x=stroke)) +
+  geom_bar(fill = "steelblue", color = "black") +
+  labs(x = "stroke", y = "") +
+  theme_minimal() + 
+  theme(panel.grid = element_blank(),
+        axis.text.y = element_blank())
+```
+
+\vspace{0.1cm}
+
+Comme on peut le voir, nous observons un très grand **déséquilibre** dans la variable stroke, ce qui est problématique mais un **ajustement** sera fait par la suite.
+
+### Variables explicatives
+
+```{r, Description des variables explicatives}
+variable_info <- data.frame(
+  Variable = c("gender", "age", "hypertension", "heart_disease", "ever_married",
+               "work_type", "Residence_type", "avg_glucose_level", "bmi", "smoking_status"),
+  Type = c("factor", "numeric", "integer", "integer", "factor",
+           "factor", "factor", "numeric", "integer", "factor"),
+  Description = c("Sexe de l'individu", 
+                  "Âge de l'individu",
+                  "Hypertension (0 = non, 1 = oui)",
+                  "Maladie cardiaque (0 = non, 1 = oui)",
+                  "Marié(e) ou non",
+                  "Type de travail",
+                  "Zone rural ou urbain",
+                  "Niveau moyen de glucose",
+                  "Indice de masse corporelle (BMI)",
+                  "Statut de fumeur"))
+  
+kable(variable_info)
+```
+
+Voici nos variables explicatives plus en détail.
+
+### Variables quantitatives 
+
+
+```{r, Test de student sur variables quanti}
+test_age <- t.test(age ~ stroke, data = df)
+test_glucose <- t.test(avg_glucose_level ~ stroke, data = df)
+test_bmi <- t.test(bmi ~ stroke, data = df)
+
+results <- data.frame(
+  Variable = c("Age", "Avg Glucose Level", "BMI"),
+  p_value = c(test_age$p.value, test_glucose$p.value, test_bmi$p.value)
+)
+```
+
+Nous avons réalisé un **test de Student** sur nos variables quantitatives afin de voir si leur moyenne différait entre les deux classes. Les p-values sont toutes **très faibles**, ce qui indique que l'âge, le taux de glucose et l’IMC varient de manière significative entre les groupes. Ces variables semblent donc **pertinentes pour la classification**.
+
+\vspace{0.1cm}
+
+```{r}
+results |> kable()
+```
+
+
+### Variables qualitatives
+
+Regardons les **proportions** que prennent les modalités dans nos variables afin d’analyser les liaisons qu’elles auraient avec la variable à prédire.
+
+```{r, grille des variables quali, fig.align='center'}
+p1 <- ggplot(df, aes(x=gender, fill = stroke)) + geom_bar(color = "black") + labs(title = "Gender") + theme_minimal() 
+p2 <- ggplot(df, aes(x=ever_married, fill = stroke)) + geom_bar(color = "black") + labs(title = "Ever Married") + theme_minimal()
+p3 <- ggplot(df, aes(x=work_type, fill = stroke)) + geom_bar(color = "black") + labs(title = "Work Type") + theme_minimal()
+p4 <- ggplot(df, aes(x=Residence_type, fill = stroke)) + geom_bar(color = "black") + labs(title = "Residence Type") + theme_minimal()
+p5 <- ggplot(df, aes(x=smoking_status, fill = stroke)) + geom_bar(color = "black") + labs(title = "Smoking Status") + theme_minimal()
+p6 <- ggplot(df, aes(x=hypertension), fill = stroke) + geom_bar(color = "black") + labs(title = "hypertension") + theme_minimal()
+p7 <- ggplot(df, aes(x=heart_disease), fill = stroke) + geom_bar(color = "black") + labs(title = "heart_disease") + theme_minimal()
+
+
+(p1 | p2 ) / (p3 | p4 ) / (p5 | p6 ) / p7 
+```
+
+\vspace{0.1cm}
+
+La variable Residence Type ne semble **pas discriminante**, car les proportions de cas avec et sans AVC y sont très similaires. À l’inverse, d’autres variables comme ever_married, work_type, ou smoking_status montrent une certaine variation entre les deux groupes. On note également, encore une fois, un **fort déséquilibre** entre les classes de la variable cible (stroke), qu’il sera nécessaire de corriger avant d’entraîner un modèle.
+
+Nous allons effectuer un test du $\chi^2$ : 
+
+\vspace{0.1cm}
+
+```{r, Test Chi^2, warning=FALSE}
+test_gender <- chisq.test(table(df$gender, df$stroke))
+test_ever_married <- chisq.test(table(df$ever_married, df$stroke))
+test_work_type <- chisq.test(table(df$work_type, df$stroke))
+test_residence_type <- chisq.test(table(df$Residence_type, df$stroke))
+test_smoking_status <- chisq.test(table(df$smoking_status, df$stroke))
+test_hypertension <- chisq.test(table(df$hypertension, df$stroke))
+test_heart_disease <- chisq.test(table(df$heart_disease, df$stroke))
+
+
+results <- data.frame(
+  Variable = c("Gender", "Ever Married", "Work Type", "Residence Type", "Smoking Status", 
+               "Hypertension", "Heart Disease"),
+  p_value = c(test_gender$p.value, test_ever_married$p.value, test_work_type$p.value, 
+              test_residence_type$p.value, test_smoking_status$p.value,
+              test_hypertension$p.value, test_heart_disease$p.value)
+)
+
+kable(results)
+```
+
+Nous pouvons observer que deux de nos variables ne sont **pas significatives** : le genre est donc probablement moins utile pour prédire un AVC, tout comme le lieu d’habitation (rural ou urbain), ce que nous avions déjà pu constater à travers sa distribution précédente.
+
+## Préparation des données 
+
+### Colinéarité 
+
+Avant la préparation de nos données, portons un regard sur la **colinéarité** de nos variables quantitatives.
+
+```{r, Colinéarité, fig.align='center', fig.height=4, fig.width=5}
+corrplot::corrplot(cor(df[,-c(1,3,4,5,6,7,10,11)]), 
+                   method = "color",
+                   col = colorRampPalette(c("blue", "white", "red"))(200),
+                   type = "upper",
+                   diag = FALSE,
+                   tl.col = "black",
+                   addCoef.col = "black")
+```
+
+\vspace{0.1cm}
+
+Nos variables sont **peu corrélées** entre elles, ce qui signifie qu’il n’est pas nécessaire d’agir sur la colinéarité à ce stade. Nous aurions pu, si besoin, traiter automatiquement via un **step_corr()** dans les recettes de nos modèles.
+
+  \vspace{0.1cm}
+
+### Échantillonage
+
+- Comme dit auparavant, nous avons un **gros déséquilibre** sur la variable à prédire **stroke**.
+
+- Nous allons donc utiliser **l’algorithme SMOTE** pour équilibrer nos données, via **step_smote()** de la librairie themis. Cette méthode permet de **créer de nouvelles observations** pour la classe minoritaire, en s’inspirant de celles déjà présentes. L’idée est **d’équilibrer les données** sans simplement copier les anciennes, ce qui aide le modèle à mieux apprendre.
+
+- Et afin d’optimiser nos hyperparamètres, nous allons effectuer une **validation croisée à 10 plis**.
+
+### Découpage des données
+
+```{r, Découpage des données}
+split_data <- initial_split(df, prop = 3/4, strata = stroke)
+
+data_train <- split_data |> training()
+
+df_folds <- vfold_cv(data_train, v = 10,strata = stroke) 
+```
+
+- **3/4** des données seront utilisées pour l'entraînement et **1/4** pour les données test.
+
+- Pour que les classes soient **équitablement réparties** dans ce découpage, nous utiliserons l’argument **strata**. Cet argument permet de **stratifier** les données (s'assurer que chaque pli de la validation croisée contient à peu près la même proportion de chaque classe cible).
+
+- Pour nos variables qualitatives, on fera un **encodage One-Hot**, c’est-à-dire que chaque modalité sera transformée en une colonne supplémentaire contenant 0 ou 1, grâce à la fonction **step_dummy()**. (Par exemple, pour la variable WorkType, une colonne sera créée par modalité, comme WorkType_Private, qui prendra la valeur 1 ou 0 selon le cas.)
+
+## Métriques
+
+- Dans le cadre de cette étude, nous privilégierons la métrique **recall** plutôt que la simple accuracy. En effet, dans le domaine médical, et plus particulièrement dans **la détection d’AVC**, les cas positifs sont rares par rapport aux cas négatifs. Une **forte accuracy** pourrait donc être **trompeuse**, car le modèle pourrait prédire majoritairement l'absence d'AVC sans réellement identifier les cas à risque.
+
+- Le **recall** mesure la capacité du modèle à **détecter correctement** les cas positifs. Un faible recall signifierait que des patients ayant fait un AVC ne sont pas détectés, ce qui peut avoir de **lourdes conséquences**. Dans ce contexte, il est préférable de générer des faux positifs (alerter à tort) que de manquer de vrais cas (faux négatifs).
+
+# Construction des modèles
+
+## Linear Discriminant Analysis
+
+### Spécification et recette du modèle
+
+\vspace{0.2cm}
+
+```{r, echo=TRUE}
+lda_mod <- discrim_linear() |>
+  set_engine("MASS") |> 
+  set_mode("classification")
+
+rec_lda <- recipe(stroke ~ ., data = data_train) |> 
+  step_center(all_numeric_predictors()) |>  
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |> 
+  step_smote(stroke, over_ratio = tune(), neighbors = tune())
+```
+
+\vspace{0.1cm}
+
+- Tout d’abord, nous avons **centré et réduit** toutes nos variables numériques grâce à **step_center()** et **step_scale()**, afin d’uniformiser leurs échelles. 
+
+- Nous utilisons ensuite **l’algorithme SMOTE** pour corriger le **déséquilibre** de la variable cible. Le paramètre **over_ratio** détermine le degré de suréchantillonnage de la classe minoritaire, tandis que **neighbors** définit le nombre de voisins pris en compte pour générer les nouvelles observations synthétiques. Nous leur avons affecté le paramètre **tune()** afin de pouvoir les **optimiser** par la suite.
+
+```{r}
+load("mod/tune/lda_tune.RData")
+load("mod/fit/lda_fit.RData")
+```
+
+### Optimisation des hyperparamètres
+
+```{r, fig.height=3, fig.width=6, fig.align='center'}
+autoplot(tune_res_lda)
+```
+
+\newpage
+
+```{r}
+lda_para <- tune_res_lda |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(over_ratio, neighbors) |> 
+  kable() |> 
+  kable_styling(font_size = 10)
+
+lda_para
+```
+
+\vspace{0.1cm}
+
+- Comme nous pouvons le constater, l’optimisation des paramètres a conduit à une valeur de **neighbors** égale à 1 et un **over_ratio** proche de 1 ce qui signifie qu'il y a presque autant d'observations synthétiques que d'observations de la classe majoritaire.
+
+### Matrice de confusion
+
+\vspace{0.1cm}
+
+```{r}
+tab_lda <- lda_fit |> collect_predictions()
+
+lda_conf_mat <- tab_lda |> 
+  conf_mat(stroke, .pred_class) 
+
+lda_conf_matrix <- as.matrix(lda_conf_mat$table) 
+
+colnames(lda_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(lda_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(lda_conf_matrix, align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+- Le modèle **LDA** est très bon par rapport au **recall** (seulement 6 faux négatifs), ce qui est essentiel dans la détection d’AVC. Malgré un taux de faux positifs élevé, il reste **adapté au contexte**, car mieux vaut alerter à tort que rater un vrai cas.
+
+### Courbe ROC
+
+\vspace{0.2cm}
+
+```{r, fig.height=3, fig.width=6, fig.align='center'}
+lda_fit |> collect_predictions() |> roc_curve(stroke, .pred_1) |> autoplot()
+```
+
+L’aire sous **la courbe ROC** semble **satisfaisante**. Par la suite, nous ne représenterons plus cette courbe, car elle est pratiquement identique pour l’ensemble de nos modèles.
+
+### Performance globale
+
+```{r}
+tab_res(tab_lda, "binary") |> kable() |> kable_styling(font_size = 8)
+```
+
+- Avec un **recall de 88,5 %**, une **accuracy de 72,3 %** et une aire sous la courbe ROC de 87,7 %, notre modèle **LDA** se positionne déjà comme **l’un des meilleurs** candidats pour la détection des AVC.
+
+## Quadratic Discriminant Analysis
+
+Nous n’avons pas pu exploiter **le modèle QDA**, en raison de **potentielles limitations** techniques dans nos données:
+
+- Les matrices de covariance pourraient être **mal conditionnées**, rendant l’estimation instable.
+
+- La QDA est **sensible à la colinéarité** entre variables. Malgré le fait qu’a priori nous ne rencontrions pas de problème à ce niveau, nous avons tout de même tenté d’appliquer un step_corr() sur nos données, ce qui n’a toutefois pas permis de stabiliser le modèle.
+
+- Le rééquilibrage par downsampling n’a pas permis de résoudre les **erreurs persistantes**.
+
+- Et enfin, la taille très réduite de la classe minoritaire (AVC) peut empêcher une estimation fiable des paramètres du modèle.
+
+## K-Nearest Neighbors
+
+### Spécification et recette du modèle
+
+```{r, echo=TRUE}
+knn_mod <- nearest_neighbor() |>
+  set_mode("classification") |>
+  set_engine("kknn") |>
+  set_args(neighbors = tune())
+
+rec_knn <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |> 
+  step_smote(stroke, over_ratio = tune())
+```
+
+- Le modèle **k-Nearest Neighbors** est un algorithme de classification basé sur la **proximité** : pour prédire la classe d’une nouvelle observation, il regarde les **k observations** les plus proches dans l’espace des variables.
+
+- Le paramètre **neighbors** correspond ici à **k**, c’est-à-dire le nombre de voisins à considérer pour prendre la décision.
+
+### Optimisation des hyperparamètres
+
+```{r}
+load("mod/tune/knn_tune.RData")
+load("mod/fit/knn_fit.RData")
+```
+
+```{r, fig.height=2.5, fig.width=6, fig.align='center'}
+autoplot(knn_tune_res)
+```
+
+
+```{r}
+knn_para <- knn_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(over_ratio, neighbors) |> 
+  kable() |> 
+  kable_styling(font_size = 10)
+
+knn_para
+```
+
+- L’optimisation a conduit à un **over_ratio** de 1.1, ce qui signifie que la classe minoritaire a été légèrement **sur-échantillonnée** pour rééquilibrer le jeu de données. Le paramètre **neighbors** est ici égal à 50, ce qui correspond au nombre de voisins utilisés par le modèle KNN pour faire ses prédictions.
+
+### Matrice de confusion
+
+\vspace{0.1cm}
+
+```{r}
+tab_knn <- knn_fit |> collect_predictions()
+
+knn_conf_mat <- tab_knn  |> 
+  conf_mat(stroke, .pred_class) 
+
+knn_conf_matrix <- as.matrix(knn_conf_mat$table) 
+
+colnames(knn_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(knn_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+kable(knn_conf_matrix, align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+-  Le modèle **KNN** présente un **recall** assez faible (24 faux négatifs sur 52 cas réels), ce qui est problématique dans un contexte comme la détection d’AVC. Bien qu’il détecte bien les non-AVC, son efficacité sur les cas critiques reste **limitée**.
+
+### Performance globale
+
+```{r}
+tab_res(tab_knn, "binary") |> kable()
+```
+
+- Comme nous l’avons dit auparavant, le modèle présente un **recall faible** de **53,8 %**, mais une **accuracy** relativement bonne de **76,9 %**, principalement due à une bonne détection des vrais négatifs. L’aire sous la courbe ROC est correcte, mais reste inférieure à celle obtenue dans le modèle précédent. Dans l’ensemble, ce modèle ne semble **pas adapté** à notre objectif, qui repose sur une détection fiable des cas d’AVC.
+
+
+## Naive Bayes
+
+### Spécification et recette du modèle
+
+\vspace{0.1cm}
+
+```{r, echo=TRUE}
+bayes_mod <- naive_Bayes(smoothness = tune(), Laplace = 1) |> 
+  set_engine("naivebayes") |> 
+  set_mode("classification")
+
+rec_bayes <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |> 
+  step_smote(stroke, over_ratio = tune(), neighbors = tune()) 
+```
+
+\newpage
+
+- Le **Naive Bayes** est un modèle simple et rapide basé sur les **probabilités**. Il suppose que les variables sont **indépendantes** entre elles et prédit la classe la plus probable. Malgré cette hypothèse forte, il donne souvent de bons résultats, surtout sur des **données déséquilibrées**. Nous allons voir ce que cela donne sur nos données.
+
+- **Laplace** permet d’éviter les probabilités nulles en ajoutant une petite constante aux effectifs, c'est utile quand une modalité n’apparaît pas dans une classe.
+
+- Le paramètre **smoothness** sert à rendre les prédictions plus **stables** pour les variables numériques. Il contrôle le niveau de lissage des distributions : plus la valeur est élevée, plus le modèle "adoucit" les différences entre les observations.
+
+### Optimisation des hyperparamètres
+
+\vspace{0.2cm}
+
+```{r}
+load("mod/tune/bayes_tune.RData")
+load("mod/fit/bayes_fit.RData")
+```
+
+```{r, fig.height=2.5, fig.width=6, fig.align='center'}
+best_neighbors <- bayes_tune_res |> 
+  select_best(metric = "recall") |> 
+  pull(neighbors)
+
+bayes_tune_res |> 
+  filter_parameters(neighbors == best_neighbors) |> 
+  autoplot(metric = "recall")
+```
+
+\vspace{0.2cm}
+
+```{r}
+bayes_para <- bayes_tune_res |> 
+  show_best(metric = "recall", n = 1) |> 
+  dplyr::select(over_ratio, neighbors, smoothness) |> 
+  kable() |> 
+  kable_styling(font_size = 12)
+
+bayes_para
+```
+
+- L’optimisation a conduit à un **smoothness de 1.5**, ce qui permet un lissage modéré des distributions numériques. Cela rend le modèle plus souple et moins sensible aux valeurs extrêmes, tout en conservant une bonne capacité de discrimination.
+
+- Et nous obtenons avec ceci un **over_ratio** de **1** et un **neighbors** de **50**.
+
+### Matrice de confusion
+
+\vspace{0.3cm}
+
+```{r}
+tab_bayes <- bayes_fit |> collect_predictions()
+
+bayes_conf_mat <- tab_bayes  |> 
+  conf_mat(stroke, .pred_class)
+
+bayes_conf_matrix <- as.matrix(bayes_conf_mat$table)
+
+colnames(bayes_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(bayes_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(bayes_conf_matrix, align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+Le modèle **naive bayes** présente un **recall très faible**. Il ne détecte que 20 cas positifs sur 52, laissant passer 32 vrais AVC, ce qui est problématique dans un contexte où la détection est prioritaire. En revanche, il affiche une **très bonne capacité à identifier les non-AVC**, avec 1 077 vrais négatifs sur 1 175. Cela se traduit par une **bonne accuracy**    , mais un recall trop faible pour être adapté à notre objectif.
+
+
+### Performance globale
+
+\vspace{0.1cm}
+
+```{r}
+tab_res(tab_bayes, "binary") |> kable()
+```
+
+- Comme nous l’avons observé, ce modèle affiche **le recall le plus faible** obtenu jusqu’à présent (38,5 %). En contrepartie, il atteint une **accuracy élevée** de 89,4 %, mais cela ne correspond pas à notre objectif. Il est donc pas adapté à nos données.
+
+## Support Vecteur Machine Linear
+
+### Spécification et recette du modèle
+
+\vspace{0.1cm}
+
+```{r, echo = TRUE}
+svm_linear_mod <- svm_linear() |>
+  set_mode("classification") |>
+  set_engine("kernlab") |> 
+  set_args(cost = tune())
+
+rec_svml <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors())  |> 
+  step_smote(stroke, over_ratio = tune(), neighbors = tune())  
+```
+
+- Le **SVM linéaire** est un modèle de classification supervisée qui cherche à séparer les classes à l’aide d’un **hyperplan optimal**. Il repose sur le principe de **maximisation de la marge**, c’est-à-dire la distance entre l’hyperplan et les points les plus proches de chaque classe (appelés vecteurs de support). L’objectif est de trouver une **séparation la plus nette possible** entre les classes, ce qui améliore la capacité du modèle à généraliser sur de nouvelles données. Ce type de modèle est particulièrement efficace dans les cas où les classes sont **séparables de manière approximativement linéaire.**
+
+- Le paramètre **cost** détermine **l’importance donnée** aux erreurs de classification. Une valeur élevée cherche à éviter les erreurs à tout prix, quitte à créer un modèle plus complexe. Une valeur faible autorise quelques erreurs pour obtenir un modèle plus simple et plus souple.
+
+### Optimisation des hyperparamètres
+
+```{r, fig.height=2, fig.width=6, fig.align='center'}
+load("mod/tune/svml_tune.RData")
+load("mod/fit/svml_fit.RData")
+
+best_neighbors_svml <- svml_tune_res |> 
+  select_best(metric = "recall") |> 
+  pull(neighbors)
+
+svml_tune_res |> 
+  filter_parameters(neighbors == best_neighbors_svml) |> 
+  autoplot(metric = "recall")
+```
+
+```{r}
+svml_para <- svml_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(over_ratio, neighbors, cost) |> 
+  kable() |> 
+  kable_styling(font_size = 10)
+
+svml_para
+```
+
+- Ici, à l’aide du graphique, on voit que le paramètre **cost** est plutôt **faible**, ce qui autorise quelques erreurs pour obtenir un modèle plus souple.
+
+### Matrice de confusion
+
+\vspace{0.2cm}
+
+```{r}
+tab_svml <- svml_fit |> collect_predictions()
+
+svml_conf_mat <- tab_svml  |> 
+  conf_mat(stroke, .pred_class) 
+
+svml_conf_matrix <- as.matrix(svml_conf_mat$table) 
+
+colnames(svml_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(svml_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+kable(svml_conf_matrix, align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+- Le modèle **identifie correctement** la majorité des vrais positifs et **commet très peu d’erreurs** de type faux négatif, ce qui est essentiel dans un contexte sensible comme la détection d’un AVC. Bien qu’il génère un grand nombre de faux positifs, cela reste acceptable dans notre cas : il vaut mieux déclencher une alerte à tort que de passer à côté d’un cas réel.
+
+
+### Performance globale
+
+\vspace{0.1cm}
+
+```{r}
+tab_res(tab_svml, "binary") |> kable()
+```
+
+- Pour rappel, la métrique principale visée est le **recall**, qui atteint ici **90,4 %**, un excellent résultat et **le meilleur obtenu jusqu’à présent**. **L’accuracy** est d’environ **70 %**, et la courbe ROC affiche une AUC autour de **87 %**, ce qui confirme la bonne performance globale du modèle. À ce stade, il s’agit donc de notre **meilleur modèle** pour prédire un AVC.
+
+## Suppport Vecteur Machine Radial
+
+### Spécification et recette du modèle
+
+\vspace{0.1cm}
+
+```{r, echo = TRUE}
+svmr_mod <- svm_rbf() |>
+  set_mode("classification") |>
+  set_engine("kernlab") |>
+  set_args(cost = tune(), rbf_sigma = tune())
+
+rec_svmr <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |> 
+  step_dummy(all_nominal_predictors()) |> 
+  step_smote(stroke, over_ratio = tune(), neighbors = 5) 
+```
+
+- Le **SVM à noyau radial** est une version **non linéaire du SVM** qui permet de séparer les classes de façon plus flexible, en traçant des **frontières de décision non linéaires**. Cela permet au modèle de mieux s’adapter aux données complexes ou non séparables linéairement.
+
+- le paramètre **rbf_sigma** règle la **finesse du modèle** dans la séparation des classes.
+
+### Optimisation des hyperparamètres
+
+```{r, fig.height=2.3, fig.width=6, fig.align='center'}
+load("mod/tune/svmr_tune.RData")
+load("mod/fit/svmr_fit.RData")
+
+svmr_best <- svmr_tune_res |> select_best(metric = "recall")
+
+svmr_tune_res |> 
+  filter_parameters(cost == svmr_best$cost) |> 
+  autoplot(metric = "recall") +
+  ggplot2::facet_null()
+```
+
+\vspace{0.2cm}
+
+```{r}
+svmr_para <- svmr_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(cost, rbf_sigma) |> 
+  kable() |> 
+  kable_styling(font_size = 10)
+
+svmr_para
+```
+
+- L’optimisation a abouti à une valeur de **cost relativement faible** (0.03125), ce qui rend le modèle **plus souple** en acceptant certaines erreurs. Le **rbf_sigma**, quant à lui, est très petit (1e-05), ce qui signifie que le modèle se concentre fortement sur les points très proches (attention au surajustement).
+
+### Matrice de confusion
+
+```{r}
+tab_svmr <- svmr_fit |> collect_predictions()
+
+svmr_conf_mat <- tab_svmr |> 
+  conf_mat(stroke, .pred_class) 
+
+svmr_conf_matrix <- as.matrix(svmr_conf_mat$table) 
+
+colnames(svmr_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(svmr_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(svmr_conf_matrix, align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+- Le modèle **détecte presque tous les AVC**, avec seulement 1 faux négatif, ce qui donne un **excellent rappel**. En revanche, il produit **beaucoup de fausses alertes**, ce qui peut poser problème, même si cela reste acceptable dans un contexte où il vaut mieux alerter à tort que rater un cas réel. 
+
+- c'est notre **meilleur modèle** pour le moment **en terme de recall**.
+
+
+### Performance globale
+
+```{r}
+tab_res(tab_svmr, "binary") |> kable() |> kable_styling(font_size = 9)
+```
+
+- Le modèle **SVM radial** affiche un **recall presque parfait de 98,1 %**, ce qui signifie qu’il détecte quasiment tous les cas d’AVC. En revanche, son **accuracy est faible** (43 %), en raison d’un grand nombre de fausses alertes. Il s’impose donc comme le **meilleur modèle** si l’on se concentre **uniquement sur le recall**, mais d’un point de vue global, un autre modèle pourrait offrir **un meilleur compromis**, ce que nous verrons en conclusion.
+
+## Arbre de décisions
+
+### Spécification et recette du modèle
+
+\vspace{0.1cm}
+
+```{r, echo=TRUE}
+dec_tree_mod <- decision_tree(tree_depth = 4, cost_complexity = 0.00001) |> 
+  set_mode("classification") |> 
+  set_engine("rpart")
+
+rec_dec_tree <- data_train |>
+  recipe(stroke ~ ., strata = stroke) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_smote(stroke, over_ratio = tune(), neighbors = tune()) 
+```
+
+\vspace{0.1cm}
+
+- **L’arbre de décision** est un modèle de classification qui repose sur une série de règles de type "si la condition est respectée alors…" permettant de **segmenter progressivement les données**. À chaque étape, il choisit la variable **qui sépare le mieux les classes**. C'est un modèle simple à comprendre et interpréter mais il peut facilement **surajuster les données** s’il est trop complexe.
+
+- **tree_depht** est un paramètre qui gère **la profondeur de l'arbre**.
+
+- Lorsqu’un arbre est **trop profond**, il risque de **surajuster les données** (overfitting). Le paramètre **cost complexity** consiste à supprimer certaines branches de l’arbre pour le rendre plus simple, et donc **plus général**.
+
+### Optimisation des hyperparamètres
+
+```{r,  fig.height=2.5, fig.width=6, fig.align='center'}
+load("mod/tune/dec_tree_tune.RData")
+load("mod/fit/dec_tree_fit.RData")
+
+dec_tree_tune_res |>
+  autoplot(metric = "recall") +
+  ggplot2::facet_null()
+```
+
+
+```{r}
+dec_tree_para <- dec_tree_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(over_ratio, neighbors) |> 
+  kable() |> 
+  kable_styling(font_size = 12)
+
+dec_tree_para
+```
+
+- Ici, nous avons uniquement **optimisé les paramètres les moins sensibles**, car l’optimisation de **cost_complexity** et **tree_depth** conduisait soit à un **arbre trop profond**, soit à un arbre **trop simpliste**. En fixant ces paramètres, nous avons obtenu un arbre **plus équilibré** et interprétable.
+
+### L'arbre
+
+\vspace{0.3cm}
+
+```{r, fig.height=3.5, fig.align='center'}
+dec_tree_fit |> 
+  extract_fit_engine() |> 
+  rpart.plot::prp(type = 0, extra = 1, split.box.col = "lightblue",
+                  roundint = FALSE)
+```
+
+\vspace{0.2cm}
+
+### Matrice de confusion
+
+\vspace{0.2cm}
+
+```{r}
+tab_dec_tree <- dec_tree_fit |> collect_predictions()
+
+dec_tree_conf_mat <- tab_dec_tree |> 
+  conf_mat(stroke, .pred_class) 
+
+dec_tree_conf_matrix <- as.matrix(dec_tree_conf_mat$table) 
+
+colnames(dec_tree_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(dec_tree_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(dec_tree_conf_matrix, align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+- Le modèle présente un **recall élevé** (il détecte la plupart des AVC), ce qui est essentiel dans ce contexte. Il rate peu de cas positifs (faux négatifs = 10), ce qui en fait un **modèle pertinent** pour ce type de problème, malgré un grand nombre de faux positifs, acceptables ici. C'est un **bon modèle** mais **pas le meilleur** comme nous l'avons vu auparavant.
+
+### Performance globale
+
+```{r}
+tab_res(tab_dec_tree, "binary") |> kable()
+```
+
+Ici, nous observons un modèle **globalement performant** dans notre contexte : un recall de **80,8 %**, une accuracy proche de **70 %**, et une aire sous la courbe ROC de **83,2 %**, indiquant une bonne capacité de discrimination.
+
+## Forêt aléatoire
+
+### Spécification et recette du modèle
+
+\vspace{0.2cm}
+
+```{r, echo = TRUE}
+rf_mod <- rand_forest(mtry = tune(), trees = tune(), min_n = tune()) |>
+  set_engine("ranger", importance = "impurity") |>
+  set_mode("classification")
+
+rf_rec <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_smote(stroke, over_ratio = 1, neighbors = 5, skip = TRUE)
+```
+
+\vspace{0.1cm}
+
+- La **forêt aléatoire** est un modèle qui combine **plusieurs arbres de décision**. Chaque arbre est construit sur un **échantillon aléatoir**e des données et, à chaque nœud, sur un sous-ensemble aléatoire de variables.
+
+- Le paramètre importance = **"impurity"** permet de mesurer **l’importance des variables** selon la réduction de **l’impureté (indice de Gini)** qu’elles apportent dans les arbres : plus une variable permet de bien séparer les classes, plus elle est jugée importante.
+
+- **min_n** : c’est le nombre minimum d’observations qu’un nœud doit contenir pour pouvoir être divisé.
+
+- **mtry** : c’est le nombre de variables que l’on teste à chaque division d’un arbre.
+
+### Optimisation des hyperparamètres
+
+```{r, , fig.height=2.5, fig.width=6}
+load("mod/tune/rf_tune.RData")
+load("mod/fit/rf_fit.RData")
+
+rf_tune_res |> 
+  autoplot(metric = "recall") +
+  ggplot2::facet_null()
+```
+
+\vspace{0.3cm}
+
+```{r}
+rf_para <- rf_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(mtry, trees, min_n) |> 
+  kable() |> 
+  kable_styling(font_size = 10)
+
+rf_para
+```
+
+\vspace{0.3cm}
+
+- L’optimisation a conduit à une valeur de **mtry = 1**, ce qui signifie que chaque arbre teste une seule variable à chaque division. Avec **min_n = 40**, les arbres sont empêchés de trop se complexifier. Le modèle s’appuie sur **500 arbres**, un nombre suffisant pour assurer une bonne stabilité des résultats.
+
+### Importance des variables
+
+\vspace{0.2cm}
+
+```{r,fig.height=3.5, fig.align='center'}
+rf_extracted <- extract_fit_parsnip(rf_fit$.workflow[[1]])
+
+rf_extracted$fit$variable.importance |> 
+  as.data.frame() |> 
+  tibble::rownames_to_column("variable") |> 
+  dplyr::rename(importance = 2) |> 
+  dplyr::arrange(desc(importance)) -> var_imp_rf
+
+var_imp_rf |> 
+  slice_max(importance, n = 15) |> 
+  ggplot(aes(x = reorder(variable, importance), y = importance)) +
+  geom_col(fill = "#c79200") +
+  coord_flip() +
+  labs(y = "Importance",
+       x = NULL) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    axis.text = element_text(size = 12)
+  )
+```
+
+\vspace{0.1cm}
+
+- Ici, **l’importance des variables est plus équilibrée**, bien qu’elle soit toujours fortement dominée par la variable âge.
+
+### Matrice de confusion
+
+```{r}
+tab_rf <- rf_fit |> collect_predictions()
+
+rf_conf_mat <- tab_rf |> 
+  conf_mat(stroke, .pred_class) 
+
+rf_conf_matrix <- as.matrix(rf_conf_mat$table) 
+
+colnames(rf_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(rf_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(rf_conf_matrix, align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+- Le modèle a l'air d'afficher une **bonne accuracy** au vu d'une bonne détection des non AVC. En revanche, le **recall reste trop faible** (seulement 28 vrais positifs sur 52), ce qui est problématique dans notre contexte, où l’objectif principal est de ne pas rater les cas d’AVC. **Ce modèle ne répond donc pas suffisamment à nos attentes**.
+
+
+### Performance globale
+
+```{r}
+tab_res(tab_rf, "binary") |> kable()
+```
+
+Malgré une accuracy de **82,9%** et une aire sous la courbe ROC de **80,3%**, qui traduisent une performance globale correcte, **ce modèle n’est pas adapté** à notre objectif de détection d’AVC.
+En effet, son **recall** de seulement **53,8%** signifie qu’il échoue à identifier près de la moitié des cas positifs, ce qui est **inacceptable dans un contexte médical** où l’enjeu principal est d’éviter les faux négatifs.
+
+## Boosting
+
+### Spécification et recette du modèle
+
+\vspace{0.2cm}
+
+```{r, echo = TRUE}
+boost_mod <- boost_tree(
+  trees = tune(),              
+  tree_depth = tune(),        
+  learn_rate = tune()         
+) |> 
+  set_mode("classification") |>
+  set_engine("xgboost")
+
+boost_rec <- recipe(stroke ~ ., data = data_train) |>
+  step_center(all_numeric_predictors()) |>
+  step_scale(all_numeric_predictors()) |>
+  step_smote(stroke, over_ratio = 0.8, neighbors = 5)
+```
+
+\vspace{0.1cm}
+
+- Le **boosting** est une **méthode d’apprentissage supervisé** qui consiste à combiner plusieurs modèles simples pour former un modèle final puissant. Chaque nouveau modèle est entraîné pour corriger les erreurs commises par les précédents, en accordant plus d’importance aux observations mal classées. Cette approche permet **d’obtenir un modèle très performant**, souvent plus précis que les méthodes classiques.
+
+- le paramètre **trees** correspond aux nombres d'arbes.
+
+- Le paramètre **learn_rate** contrôle la vitesse d’apprentissage du modèle de boosting. Il **détermine l’impact de chaque nouvel arbre ajouté** à l’ensemble final.
+
+### Optimisation des hyperparamètres
+
+```{r, , fig.height=3, fig.width=6}
+load("mod/tune/boost_tune.RData")
+load("mod/fit/boost_fit.RData")
+
+boost_tune_res |> 
+  autoplot(metric = "recall") + 
+  ggplot2::facet_null()
+```
+
+\vspace{0.2cm}
+
+```{r}
+boost_para <- boost_tune_res |> 
+  show_best(metric = "recall", n = 1) |>  
+  dplyr::select(tree_depth, trees, learn_rate) |> 
+  kable() |> 
+  kable_styling(font_size = 10)
+
+boost_para
+```
+
+- Le **modèle final** utilise une **profondeur d’arbre de 3**, avec **550 arbres construits**, et un **learn_rate** très faible (0.001). Ce faible taux d’apprentissage permet une construction progressive, rendant le **modèle plus stable** et performant à long terme.
+
+### Importance des variables
+
+\vspace{0.1cm}
+
+```{r, fig.align='center', fig.height=3.5}
+boost_extracted <- extract_fit_parsnip(boost_fit$.workflow[[1]])
+
+var_imp_boost <- xgboost::xgb.importance(model = boost_extracted$fit) |> 
+  as_tibble() |> 
+  dplyr::rename(variable = Feature, importance = Gain) |> 
+  arrange(desc(importance))
+
+var_imp_boost |> 
+  slice_max(importance, n = 15) |> 
+  ggplot(aes(x = reorder(variable, importance), y = importance)) +
+  geom_col(fill = "#c79200") +
+  coord_flip() +
+  labs(y = "Importance",
+       x = NULL) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    axis.text = element_text(size = 12)
+  )
+```
+
+\vspace{0.1cm}
+
+- Le **graphique d’importance** basé sur le **critère de Gini** montre que **l’âge domine largement** les autres variables, concentrant presque toute l’importance du modèle. Cela signifie que le modèle s’appuie essentiellement sur cette seule variable pour prédire les AVC.
+
+- Un modèle plus performant **intégrerait plusieurs variables discriminantes**, pas uniquement l’âge.
+
+### Matrice de confusion
+
+```{r}
+tab_boost <- boost_fit |> collect_predictions()
+tab_boost$.pred_class <- factor(tab_boost$.pred_class, levels = c(1, 0))
+tab_boost$stroke <- factor(tab_boost$stroke, levels = c(1, 0))
+
+boost_conf_mat <- tab_boost |> 
+  conf_mat(stroke, .pred_class) 
+
+boost_conf_matrix <- as.matrix(boost_conf_mat$table) 
+
+colnames(boost_conf_matrix) <- c("1 (réel)", "0 (réel)") 
+rownames(boost_conf_matrix) <- c("1 (prédit)", "0 (prédit)") 
+
+
+kable(boost_conf_matrix, align = "c") |> 
+  row_spec(0, bold = TRUE) |>
+  column_spec(1, bold = TRUE) |> 
+  kable_styling(full_width = FALSE)
+```
+
+- Le modèle présente un **bon recall**, ce qui est essentiel dans notre contexte. Bien qu’il génère un nombre important de faux positifs, cela reste acceptable. **Le modèle à l'air globalement bon.**
+
+### Performance globale 
+
+```{r}
+tab_res(tab_boost, "binary") |> kable()
+```
+
+- Avec un **recall** de **82,7 %**, une **accuracy** proche **70 %** et une aire sous la **courbe ROC** de **83,2 %**, le modèle montre des **performances globalement bonnes**. Toutefois, pour un modèle de **boosting**, on aurait pu s’attendre à de meilleurs résultats. Nous reviendrons sur ces limites dans la conclusion.
+
+# Choix du modèle
+
+## Les courbes ROC
+
+```{r, fig.align='center', fig.height=4}
+lda_roc <- lda_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "LDA")
+
+svml_roc <- svml_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "SVM Linéaire")
+
+svmr_roc <- svmr_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "SVM Radial")
+
+knn_roc <- knn_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "KNN")
+
+bayes_roc <- bayes_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "Naive Bayes")
+
+dec_tree_roc <- dec_tree_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "Decision Tree")
+
+rf_roc <- rf_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "Random Forest")
+
+boost_roc <- boost_fit |> collect_predictions() |> 
+  roc_curve(stroke, .pred_1) |> 
+  mutate(model = "Boosting")
+
+roc_all <- bind_rows(lda_roc, svml_roc, svmr_roc, knn_roc, bayes_roc, dec_tree_roc, rf_roc, boost_roc) 
+
+ggplot(roc_all, aes(x = 1 - specificity, y = sensitivity, color = model)) +
+  geom_path(linewidth = 0.8) +
+  geom_abline(lty = 2, color = "red") +
+  labs(x = "1 - spécificité",
+    y = "sensitivity",
+    color = "Modèles"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    legend.position = "right",
+    plot.title = element_text(face = "bold", size = 18)
+  )
+```
+
+Ici, on observe que les modèles ayant la plus grande aire sous la courbe ROC sont **la LDA et le SVM linéaire**, c’est-à-dire nos **deux modèles linéaires**.
+
+## Les performances globales
+
+![](tab_result.png)
+
+\newpage
+
+## Conclusion
+
+\vspace{0.2cm}
+
+- L’ensemble des modèles testés présente des **performances variables** en fonction des métriques observées. Dans le cadre spécifique de la **détection des AVC**, où le recall est prioritaire afin de ne **manquer aucun cas positif**, les modèles les plus performants sont **la LDA et le SVM linéaire**, avec des scores de recall respectifs de **88,5%** et **90,4%**.
+
+\vspace{0.2cm}
+
+- Bien qu’ils ne soient pas **les modèles les plus complexes**, ces deux méthodes linéaires montrent des **résultats solides et cohérents**. Cela montre que la séparation entre les classes dans nos données est **probablement linéaire**, ce qui rend ces approches particulièrement bien adaptées à notre cas. Contrairement à certaines attentes, des modèles plus sophistiqués comme le **Random Forest** ou le **Boosting** n’offrent pas ici de **gain significatif** sur le critère principal (recall), et présentent même un **recall inférieur**, ce qui les rend **moins pertinents** dans notre contexte (ils restent tout de même de bons modèles).
+
+\vspace{0.2cm}
+
+- En résumé, **la LDA et le SVM linéaire** apparaissent comme des **choix efficaces**, à la fois pour leur **simplicité**, leur **interprétabilité** et leur **capacité à détecter** correctement **les cas d’AVC** dans notre jeu de données.
+
+
+
+
+
